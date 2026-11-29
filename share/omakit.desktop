@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Omakit
+Name[da]=Omakit
+Comment=Inspect, recreate, and safely revert Omarchy customizations
+Comment[da]=Undersøg, genskab og fortryd Omarchy-tilpasninger sikkert
+Exec=omakit %f
+Icon=omakit
+Terminal=false
+Categories=Utility;
+MimeType=application/json;
+StartupWMClass=omakit

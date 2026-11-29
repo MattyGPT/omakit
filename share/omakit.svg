@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <rect width="64" height="64" rx="14" fill="#FFD60A"/>
+  <!-- Stacked modular kit layers / chevron blueprint mark in high-contrast dark stroke -->
+  <path d="M32 14 L50 24 L32 34 L14 24 Z" fill="none" stroke="#111114" stroke-width="4" stroke-linejoin="round"/>
+  <path d="M14 33 L32 43 L50 33" fill="none" stroke="#111114" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M14 42 L32 52 L50 42" fill="none" stroke="#111114" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

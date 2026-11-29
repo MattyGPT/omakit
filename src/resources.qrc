@@ -1,0 +1,15 @@
+<RCC>
+    <qresource prefix="/">
+        <file alias="Main.qml">Main.qml</file>
+        <file alias="OmakitButton.qml">OmakitButton.qml</file>
+        <file alias="OmakitFilterBar.qml">OmakitFilterBar.qml</file>
+        <file alias="OmakitItemList.qml">OmakitItemList.qml</file>
+        <file alias="OmakitDetailPane.qml">OmakitDetailPane.qml</file>
+        <file alias="OmakitWalkthroughCard.qml">OmakitWalkthroughCard.qml</file>
+        <file alias="OmakitQueueDrawer.qml">OmakitQueueDrawer.qml</file>
+        <file alias="OmakitDialogs.qml">OmakitDialogs.qml</file>
+        <file alias="omakit.svg">../share/omakit.svg</file>
+        <file alias="i18n/en.json">i18n/en.json</file>
+        <file alias="i18n/da.json">i18n/da.json</file>
+    </qresource>
+</RCC>

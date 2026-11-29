@@ -1,0 +1,950 @@
+{
+  "meta": {
+    "schema_version": "1.1",
+    "generator_version": "1.1.0",
+    "generated_at": "2026-11-28T14:30:00Z",
+    "semantic_hash": "9f4c2a1e8b7d0316",
+    "machine": {
+      "hostname": "omarchy-workstation",
+      "user": "alex",
+      "kernel": "6.14.2-arch1-1",
+      "arch": "x86_64",
+      "omarchy_version": "4.6.0",
+      "omarchy_package": "omarchy 4.6.0-1",
+      "omarchy_channel": "stable",
+      "omarchy_repo_url": "https://pkgs.omarchy.org/$arch",
+      "hardware_model": "Framework Laptop 16",
+      "cpu": "AMD Ryzen 7 7840HS",
+      "memory_gib": 32.0,
+      "gpus": [
+        "AMD Radeon 780M Graphics"
+      ],
+      "hyprland_package": "hyprland 0.49.0-1",
+      "install_date": "2026-06-15"
+    }
+  },
+  "summary": {
+    "total_items": 18,
+    "by_category": {
+      "configs": 2,
+      "defaults": 5,
+      "packages": 5,
+      "plugins": 2,
+      "services": 1,
+      "system": 1,
+      "themes": 1,
+      "webapps": 1
+    },
+    "by_portability": {
+      "machine-specific": 1,
+      "personal": 1,
+      "portable": 16
+    }
+  },
+  "composite_stacks": [
+    {
+      "id": "stack:dev-terminal-kit",
+      "name": "Ghostty & Dev Terminal Kit",
+      "portability": "portable",
+      "summary": "Switches the default terminal to Ghostty with custom font/padding overrides, installs Helix and Ripgrep, and adds a clean Hyprland scratchpad keybinding.",
+      "detect_paths": [
+        "~/.config/ghostty/config",
+        "~/.config/hypr/bindings.lua"
+      ],
+      "member_ids": [
+        "pkg:ghostty",
+        "pkg:helix",
+        "pkg:ripgrep",
+        "default:terminal",
+        "config:ghostty/config",
+        "config:hypr/bindings.lua"
+      ],
+      "reinstall_commands": [
+        "omarchy pkg add ghostty helix ripgrep",
+        "omarchy install terminal ghostty"
+      ],
+      "uninstall_commands": [
+        "omarchy default terminal foot",
+        "omarchy refresh config ghostty/config",
+        "omarchy refresh config hypr/bindings.lua",
+        "omarchy pkg drop ghostty helix ripgrep"
+      ],
+      "warnings": [
+        "Reverting configs creates automatic snapshots in ~/.local/state/omakit/backups before restoring stock files"
+      ]
+    },
+    {
+      "id": "stack:catppuccin-shell-suite",
+      "name": "Catppuccin Mocha & Weather Bar Suite",
+      "portability": "portable",
+      "summary": "Installs a community Catppuccin Mocha theme alongside a live weather bar widget and syncs the active theme.",
+      "detect_paths": [
+        "~/.config/omarchy/themes/catppuccin-mocha-custom",
+        "~/.config/omarchy/plugins/acme.weather"
+      ],
+      "member_ids": [
+        "theme:catppuccin-mocha-custom",
+        "plugin:acme.weather",
+        "default:theme"
+      ],
+      "reinstall_commands": [
+        "omarchy theme install https://github.com/example/omarchy-catppuccin-mocha-theme.git",
+        "omarchy plugin add https://github.com/example/omarchy-weather-plugin.git --enable --yes",
+        "omarchy theme set catppuccin-mocha-custom"
+      ],
+      "uninstall_commands": [
+        "omarchy plugin disable acme.weather",
+        "omarchy plugin remove acme.weather --yes",
+        "omarchy theme set tokyo-night",
+        "omarchy theme remove catppuccin-mocha-custom"
+      ],
+      "warnings": [
+        "Switches active theme back to stock tokyo-night before removing the custom theme directory"
+      ]
+    }
+  ],
+  "items": [
+    {
+      "id": "pkg:ghostty",
+      "category": "packages",
+      "subcategory": "arch-repo",
+      "name": "ghostty",
+      "description": "Fast, native, feature-rich GPU-accelerated terminal emulator",
+      "portability": "portable",
+      "status": "installed",
+      "source": {
+        "type": "pacman-arch",
+        "repo": "extra",
+        "url": "https://ghostty.org",
+        "version": "1.2.0-1"
+      },
+      "reinstall": {
+        "supported": true,
+        "method": "command",
+        "commands": [
+          "omarchy pkg add ghostty"
+        ],
+        "requires_elevation": true,
+        "notes": "Installed from official Arch extra repository."
+      },
+      "uninstall": {
+        "supported": true,
+        "method": "command",
+        "commands": [
+          "omarchy pkg drop ghostty"
+        ],
+        "requires_elevation": true,
+        "notes": "Runs pacman -Rns --print cascade check before removing."
+      },
+      "check_installed": {
+        "type": "pacman_pkg",
+        "target": "ghostty",
+        "expected": "installed"
+      },
+      "paths": [],
+      "backup_paths": [],
+      "warnings": [
+        "Requires administrator privileges"
+      ],
+      "stack_ids": [
+        "stack:dev-terminal-kit"
+      ],
+      "details": {
+        "group": "Terminal & Shell",
+        "install_date": "2026-07-04"
+      }
+    },
+    {
+      "id": "pkg:helix",
+      "category": "packages",
+      "subcategory": "arch-repo",
+      "name": "helix",
+      "description": "A post-modern modal text editor with built-in tree-sitter and LSP support",
+      "portability": "portable",
+      "status": "installed",
+      "source": {
+        "type": "pacman-arch",
+        "repo": "extra",
+        "url": "https://helix-editor.com",
+        "version": "25.07-1"
+      },
+      "reinstall": {
+        "supported": true,
+        "method": "command",
+        "commands": [
+          "omarchy pkg add helix"
+        ],
+        "requires_elevation": true,
+        "notes": "Modal terminal editor."
+      },
+      "uninstall": {
+        "supported": true,
+        "method": "command",
+        "commands": [
+          "omarchy pkg drop helix"
+        ],
+        "requires_elevation": true,
+        "notes": ""
+      },
+      "check_installed": {
+        "type": "pacman_pkg",
+        "target": "helix",
+        "expected": "installed"
+      },
+      "paths": [],
+      "backup_paths": [],
+      "warnings": [
+        "Requires administrator privileges"
+      ],
+      "stack_ids": [
+        "stack:dev-terminal-kit"
+      ],
+      "details": {
+        "group": "Editors & Dev Tools",
+        "install_date": "2026-07-04"
+      }
+    },
+    {
+      "id": "pkg:ripgrep",
+      "category": "packages",
+      "subcategory": "arch-repo",
+      "name": "ripgrep",
+      "description": "Fast recursive search tool combining grep usability with raw speed",
+      "portability": "portable",
+      "status": "installed",
+      "source": {
+        "type": "pacman-arch",
+        "repo": "extra",
+        "url": "https://github.com/BurntSushi/ripgrep",
+        "version": "14.1.1-1"
+      },
+      "reinstall": {
+        "supported": true,
+        "method": "command",
+        "commands": [
+          "omarchy pkg add ripgrep"
+        ],
+        "requires_elevation": true,
+        "notes": ""
+      },
+      "uninstall": {
+        "supported": true,
+        "method": "command",
+        "commands": [
+          "omarchy pkg drop ripgrep"
+        ],
+        "requires_elevation": true,
+        "notes": ""
+      },
+      "check_installed": {
+        "type": "pacman_pkg",
+        "target": "ripgrep",
+        "expected": "installed"
+      },
+      "paths": [],
+      "backup_paths": [],
+      "warnings": [
+        "Requires administrator privileges"
+      ],
+      "stack_ids": [
+        "stack:dev-terminal-kit"
+      ],
+      "details": {
+        "group": "CLI Utilities",
+        "install_date": "2026-07-04"
+      }
+    },
+    {
+      "id": "pkg:zen-browser-bin",
+      "category": "packages",
+      "subcategory": "aur",
+      "name": "zen-browser-bin",
+      "description": "Privacy-focused Firefox-based browser with vertical tabs and workspaces",
+      "portability": "portable",
+      "status": "installed",
+      "source": {
+        "type": "pacman-aur",
+        "repo": "AUR",
+        "url": "https://zen-browser.app",
+        "version": "1.12.4b-1"
+      },
+      "reinstall": {
+        "supported": true,
+        "method": "command",
+        "commands": [
+          "omarchy pkg aur add zen-browser-bin"
+        ],
+        "requires_elevation": true,
+        "notes": "Built from AUR via yay with optional terminal review."
+      },
+      "uninstall": {
+        "supported": true,
+        "method": "command",
+        "commands": [
+          "omarchy pkg drop zen-browser-bin"
+        ],
+        "requires_elevation": true,
+        "notes": ""
+      },
+      "check_installed": {
+        "type": "pacman_pkg",
+        "target": "zen-browser-bin",
+        "expected": "installed"
+      },
+      "paths": [],
+      "backup_paths": [],
+      "warnings": [
+        "AUR community package — built via yay and installed with pkexec",
+        "Requires administrator privileges"
+      ],
+      "stack_ids": [],
+      "details": {
+        "group": "Web & Communication",
+        "install_date": "2026-08-12"
+      }
+    },
+    {
+      "id": "pkg-removed:google-chrome",
+      "category": "packages",
+      "subcategory": "removed-stock",
+      "name": "Removed Stock Package: google-chrome",
+      "description": "Present in stock omarchy-base.packages but removed on omarchy-workstation.",
+      "portability": "portable",
+      "status": "removed_from_stock",
+      "source": {
+        "type": "omarchy-stock-base"
+      },
+      "reinstall": {
+        "supported": true,
+        "method": "command",
+        "commands": [
+          "omarchy pkg drop google-chrome"
+        ],
+        "requires_elevation": true,
+        "notes": "Drop stock Chrome if using an alternative browser."
+      },
+      "uninstall": {
+        "supported": true,
+        "method": "command",
+        "commands": [
+          "omarchy pkg add google-chrome"
+        ],
+        "requires_elevation": true,
+        "notes": "Restore stock Omarchy browser package."
+      },
+      "check_installed": {
+        "type": "pacman_pkg",
+        "target": "google-chrome",
+        "expected": "absent"
+      },
+      "paths": [],
+      "backup_paths": [],
+      "warnings": [
+        "Requires administrator privileges"
+      ],
+      "stack_ids": []
+    },
+    {
+      "id": "config:hypr/bindings.lua",
+      "category": "configs",
+      "subcategory": "hypr",
+      "name": "hypr: bindings.lua",
+      "description": "Custom Hyprland keybindings for Ghostty scratchpad and quick workspace switching.",
+      "portability": "portable",
+      "status": "locally_modified",
+      "source": {
+        "type": "config-diff"
+      },
+      "reinstall": {
+        "supported": false,
+        "method": "copy-config",
+        "commands": [
+          "# Review diff below and apply custom bindings to ~/.config/hypr/bindings.lua"
+        ],
+        "requires_elevation": false,
+        "notes": "User configs are never overwritten blindly during manifest import."
+      },
+      "uninstall": {
+        "supported": true,
+        "method": "refresh",
+        "commands": [
+          "omarchy refresh config hypr/bindings.lua"
+        ],
+        "requires_elevation": false,
+        "notes": "Backs up your current file and restores stock /usr/share/omarchy/config/hypr/bindings.lua."
+      },
+      "check_installed": {
+        "type": "path_exists",
+        "target": "~/.config/hypr/bindings.lua",
+        "expected": "sha256:9b6b1c4e82a3d91f7e5082a9c41f7b2a840e12d3c9f7a8b1e2c3d4f506172839"
+      },
+      "paths": [
+        "~/.config/hypr/bindings.lua"
+      ],
+      "backup_paths": [
+        "~/.config/hypr/bindings.lua"
+      ],
+      "warnings": [
+        "Reverting replaces your modified Hyprland bindings with Omarchy stock defaults (backup saved automatically)"
+      ],
+      "stack_ids": [
+        "stack:dev-terminal-kit"
+      ],
+      "config_diff": {
+        "stock_path": "/usr/share/omarchy/config/hypr/bindings.lua",
+        "sha256": "9b6b1c4e82a3d91f7e5082a9c41f7b2a840e12d3c9f7a8b1e2c3d4f506172839",
+        "unified_diff": "--- /usr/share/omarchy/config/hypr/bindings.lua\n+++ ~/.config/hypr/bindings.lua\n@@ -14,6 +14,10 @@\n -- Application shortcuts\n o.bind(\"SUPER\", \"Return\", { terminal = true })\n+o.bind(\"SUPER SHIFT\", \"Return\", { exec = \"ghostty --class=scratchpad\" })\n+o.bind(\"SUPER\", \"O\", { exec = \"omakit\" })\n+\n+-- Quick focus previous workspace\n+o.bind(\"SUPER\", \"Tab\", { hypr = \"workspace previous\" })\n"
+      }
+    },
+    {
+      "id": "config:ghostty/config",
+      "category": "configs",
+      "subcategory": "ghostty",
+      "name": "ghostty: config",
+      "description": "Custom Ghostty window padding, font ligatures, and subtle background opacity.",
+      "portability": "portable",
+      "status": "locally_modified",
+      "source": {
+        "type": "config-diff"
+      },
+      "reinstall": {
+        "supported": false,
+        "method": "copy-config",
+        "commands": [
+          "# Review diff below and apply to ~/.config/ghostty/config"
+        ],
+        "requires_elevation": false,
+        "notes": ""
+      },
+      "uninstall": {
+        "supported": true,
+        "method": "refresh",
+        "commands": [
+          "omarchy refresh config ghostty/config"
+        ],
+        "requires_elevation": false,
+        "notes": "Restores stock Ghostty config with automatic backup."
+      },
+      "check_installed": {
+        "type": "path_exists",
+        "target": "~/.config/ghostty/config",
+        "expected": "sha256:41a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f80"
+      },
+      "paths": [
+        "~/.config/ghostty/config"
+      ],
+      "backup_paths": [
+        "~/.config/ghostty/config"
+      ],
+      "warnings": [
+        "Restores Omarchy stock Ghostty settings after saving a backup snapshot"
+      ],
+      "stack_ids": [
+        "stack:dev-terminal-kit"
+      ],
+      "config_diff": {
+        "stock_path": "/usr/share/omarchy/config/ghostty/config",
+        "sha256": "41a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f80",
+        "unified_diff": "--- /usr/share/omarchy/config/ghostty/config\n+++ ~/.config/ghostty/config\n@@ -6,3 +6,6 @@\n window-padding-x = 12\n-window-padding-y = 12\n+window-padding-y = 10\n+background-opacity = 0.94\n+cursor-style = bar\n+mouse-hide-while-typing = true\n"
+      }
+    },
+    {
+      "id": "default:terminal",
+      "category": "defaults",
+      "subcategory": "terminal",
+      "name": "Default Terminal: ghostty",
+      "description": "Changed from stock (foot) to ghostty.",
+      "portability": "portable",
+      "status": "active",
+      "source": {
+        "type": "omarchy-default",
+        "stock": "foot",
+        "current": "ghostty"
+      },
+      "reinstall": {
+        "supported": true,
+        "method": "command",
+        "commands": [
+          "omarchy install terminal ghostty"
+        ],
+        "requires_elevation": false,
+        "notes": ""
+      },
+      "uninstall": {
+        "supported": true,
+        "method": "command",
+        "commands": [
+          "omarchy default terminal foot"
+        ],
+        "requires_elevation": false,
+        "notes": "Reverts xdg-terminal-exec back to stock foot."
+      },
+      "check_installed": {
+        "type": "omarchy_default",
+        "target": "terminal",
+        "expected": "ghostty"
+      },
+      "paths": [
+        "~/.config/xdg-terminals.list"
+      ],
+      "backup_paths": [
+        "~/.config/xdg-terminals.list"
+      ],
+      "warnings": [],
+      "stack_ids": [
+        "stack:dev-terminal-kit"
+      ]
+    },
+    {
+      "id": "default:browser",
+      "category": "defaults",
+      "subcategory": "browser",
+      "name": "Default Web Browser: firefox.desktop",
+      "description": "Changed from stock (google-chrome.desktop) to firefox.desktop.",
+      "portability": "portable",
+      "status": "active",
+      "source": {
+        "type": "omarchy-default",
+        "stock": "google-chrome.desktop",
+        "current": "firefox.desktop"
+      },
+      "reinstall": {
+        "supported": true,
+        "method": "command",
+        "commands": [
+          "omarchy default browser firefox"
+        ],
+        "requires_elevation": false,
+        "notes": ""
+      },
+      "uninstall": {
+        "supported": true,
+        "method": "command",
+        "commands": [
+          "omarchy default browser chrome"
+        ],
+        "requires_elevation": false,
+        "notes": ""
+      },
+      "check_installed": {
+        "type": "omarchy_default",
+        "target": "browser",
+        "expected": "firefox"
+      },
+      "paths": [
+        "~/.config/mimeapps.list"
+      ],
+      "backup_paths": [
+        "~/.config/mimeapps.list"
+      ],
+      "warnings": [],
+      "stack_ids": []
+    },
+    {
+      "id": "default:editor",
+      "category": "defaults",
+      "subcategory": "editor",
+      "name": "Default Editor: helix",
+      "description": "Changed from stock (plain) to helix.",
+      "portability": "portable",
+      "status": "active",
+      "source": {
+        "type": "omarchy-default",
+        "stock": "plain",
+        "current": "helix"
+      },
+      "reinstall": {
+        "supported": true,
+        "method": "command",
+        "commands": [
+          "omarchy default editor helix"
+        ],
+        "requires_elevation": false,
+        "notes": ""
+      },
+      "uninstall": {
+        "supported": true,
+        "method": "command",
+        "commands": [
+          "omarchy default editor plain"
+        ],
+        "requires_elevation": false,
+        "notes": ""
+      },
+      "check_installed": {
+        "type": "omarchy_default",
+        "target": "editor",
+        "expected": "helix"
+      },
+      "paths": [],
+      "backup_paths": [],
+      "warnings": [],
+      "stack_ids": []
+    },
+    {
+      "id": "default:theme",
+      "category": "defaults",
+      "subcategory": "theme",
+      "name": "Active Theme: catppuccin-mocha-custom",
+      "description": "Changed from stock (Tokyo Night) to catppuccin-mocha-custom.",
+      "portability": "portable",
+      "status": "active",
+      "source": {
+        "type": "omarchy-default",
+        "stock": "Tokyo Night",
+        "current": "catppuccin-mocha-custom"
+      },
+      "reinstall": {
+        "supported": true,
+        "method": "command",
+        "commands": [
+          "omarchy theme set catppuccin-mocha-custom"
+        ],
+        "requires_elevation": false,
+        "notes": ""
+      },
+      "uninstall": {
+        "supported": true,
+        "method": "command",
+        "commands": [
+          "omarchy theme set tokyo-night"
+        ],
+        "requires_elevation": false,
+        "notes": ""
+      },
+      "check_installed": {
+        "type": "omarchy_default",
+        "target": "theme",
+        "expected": "catppuccin-mocha-custom"
+      },
+      "paths": [],
+      "backup_paths": [],
+      "warnings": [],
+      "stack_ids": [
+        "stack:catppuccin-shell-suite"
+      ]
+    },
+    {
+      "id": "plugin:acme.weather",
+      "category": "plugins",
+      "subcategory": "git-plugin",
+      "name": "Weather Bar Widget",
+      "description": "Compact live weather and UV indicator for the Omarchy top bar.",
+      "portability": "portable",
+      "status": "active",
+      "source": {
+        "type": "git-plugin",
+        "url": "https://github.com/example/omarchy-weather-plugin.git",
+        "commit": "a4f91c2",
+        "version": "0.4.1"
+      },
+      "reinstall": {
+        "supported": true,
+        "method": "git-clone",
+        "commands": [
+          "omarchy plugin add https://github.com/example/omarchy-weather-plugin.git --enable --yes"
+        ],
+        "requires_elevation": false,
+        "notes": ""
+      },
+      "uninstall": {
+        "supported": true,
+        "method": "remove",
+        "commands": [
+          "omarchy plugin disable acme.weather",
+          "omarchy plugin remove acme.weather --yes"
+        ],
+        "tier1_commands": [
+          "omarchy plugin disable acme.weather"
+        ],
+        "requires_elevation": false,
+        "notes": "Can be disabled reversibly before full removal."
+      },
+      "check_installed": {
+        "type": "plugin_active",
+        "target": "acme.weather",
+        "expected": "active"
+      },
+      "paths": [
+        "~/.config/omarchy/plugins/acme.weather"
+      ],
+      "backup_paths": [
+        "~/.config/omarchy/plugins/acme.weather"
+      ],
+      "warnings": [],
+      "local_modifications": [],
+      "stack_ids": [
+        "stack:catppuccin-shell-suite"
+      ]
+    },
+    {
+      "id": "plugin:acme.pomodoro",
+      "category": "plugins",
+      "subcategory": "git-plugin",
+      "name": "Pomodoro Timer (Inactive)",
+      "description": "Optional focus timer bar widget installed locally but disabled in shell.json.",
+      "portability": "portable",
+      "status": "inactive",
+      "source": {
+        "type": "git-plugin",
+        "url": "https://github.com/example/omarchy-pomodoro-plugin.git",
+        "commit": "3d8e01f",
+        "version": "0.2.0"
+      },
+      "reinstall": {
+        "supported": true,
+        "method": "git-clone",
+        "commands": [
+          "omarchy plugin add https://github.com/example/omarchy-pomodoro-plugin.git --yes"
+        ],
+        "requires_elevation": false,
+        "notes": ""
+      },
+      "uninstall": {
+        "supported": true,
+        "method": "remove",
+        "commands": [
+          "omarchy plugin remove acme.pomodoro --yes"
+        ],
+        "requires_elevation": false,
+        "notes": ""
+      },
+      "check_installed": {
+        "type": "plugin_active",
+        "target": "acme.pomodoro",
+        "expected": "installed"
+      },
+      "paths": [
+        "~/.config/omarchy/plugins/acme.pomodoro"
+      ],
+      "backup_paths": [],
+      "warnings": [],
+      "local_modifications": [],
+      "stack_ids": []
+    },
+    {
+      "id": "theme:catppuccin-mocha-custom",
+      "category": "themes",
+      "subcategory": "git-theme",
+      "name": "catppuccin-mocha-custom",
+      "description": "Community Catppuccin Mocha Omarchy theme with high-contrast terminal colors.",
+      "portability": "portable",
+      "status": "active",
+      "source": {
+        "type": "git-theme",
+        "url": "https://github.com/example/omarchy-catppuccin-mocha-theme.git",
+        "commit": "7c21e0b"
+      },
+      "reinstall": {
+        "supported": true,
+        "method": "command",
+        "commands": [
+          "omarchy theme install https://github.com/example/omarchy-catppuccin-mocha-theme.git"
+        ],
+        "requires_elevation": false,
+        "notes": ""
+      },
+      "uninstall": {
+        "supported": true,
+        "method": "remove",
+        "commands": [
+          "omarchy theme set tokyo-night",
+          "omarchy theme remove catppuccin-mocha-custom"
+        ],
+        "requires_elevation": false,
+        "notes": "Safely switches to stock tokyo-night before deleting the theme folder."
+      },
+      "check_installed": {
+        "type": "theme_installed",
+        "target": "catppuccin-mocha-custom",
+        "expected": "active"
+      },
+      "paths": [
+        "~/.config/omarchy/themes/catppuccin-mocha-custom"
+      ],
+      "backup_paths": [],
+      "warnings": [],
+      "stack_ids": [
+        "stack:catppuccin-shell-suite"
+      ]
+    },
+    {
+      "id": "service:user/dotfiles-sync.timer",
+      "category": "services",
+      "subcategory": "user",
+      "name": "dotfiles-sync.timer",
+      "description": "Daily user timer running omakit scan --json to refresh customization backups.",
+      "portability": "portable",
+      "status": "active",
+      "source": {
+        "type": "systemd-user"
+      },
+      "reinstall": {
+        "supported": true,
+        "method": "command",
+        "commands": [
+          "systemctl --user enable --now dotfiles-sync.timer"
+        ],
+        "requires_elevation": false,
+        "notes": ""
+      },
+      "uninstall": {
+        "supported": true,
+        "method": "disable",
+        "commands": [
+          "systemctl --user disable --now dotfiles-sync.timer"
+        ],
+        "requires_elevation": false,
+        "notes": "Disables the timer without removing your unit file unless requested."
+      },
+      "check_installed": {
+        "type": "systemd_enabled",
+        "target": "user:dotfiles-sync.timer",
+        "expected": "enabled"
+      },
+      "paths": [
+        "~/.config/systemd/user/dotfiles-sync.timer"
+      ],
+      "backup_paths": [
+        "~/.config/systemd/user/dotfiles-sync.timer"
+      ],
+      "warnings": [],
+      "stack_ids": [],
+      "details": {
+        "schedule": "daily",
+        "exec_start": "/usr/bin/omakit scan --json"
+      }
+    },
+    {
+      "id": "desktop:DevDocs.desktop",
+      "category": "webapps",
+      "subcategory": "webapp",
+      "name": "DevDocs",
+      "description": "Offline-capable API documentation web app launcher.",
+      "portability": "portable",
+      "status": "active",
+      "source": {
+        "type": "webapp",
+        "url": "https://devdocs.io"
+      },
+      "reinstall": {
+        "supported": true,
+        "method": "command",
+        "commands": [
+          "omarchy webapp install \"DevDocs\" https://devdocs.io devdocs"
+        ],
+        "requires_elevation": false,
+        "notes": ""
+      },
+      "uninstall": {
+        "supported": true,
+        "method": "remove",
+        "commands": [
+          "omarchy webapp remove DevDocs"
+        ],
+        "requires_elevation": false,
+        "notes": ""
+      },
+      "check_installed": {
+        "type": "path_exists",
+        "target": "~/.local/share/applications/DevDocs.desktop",
+        "expected": "file"
+      },
+      "paths": [
+        "~/.local/share/applications/DevDocs.desktop"
+      ],
+      "backup_paths": [
+        "~/.local/share/applications/DevDocs.desktop"
+      ],
+      "warnings": [],
+      "stack_ids": []
+    },
+    {
+      "id": "default:internal-monitor-scale",
+      "category": "defaults",
+      "subcategory": "display",
+      "name": "Internal Monitor Scale: 1.5x",
+      "description": "Explicit HiDPI scale factor for the built-in 16-inch laptop panel.",
+      "portability": "machine-specific",
+      "status": "active",
+      "source": {
+        "type": "omarchy-toggle",
+        "stock": "auto",
+        "current": "1.5"
+      },
+      "reinstall": {
+        "supported": true,
+        "method": "command",
+        "commands": [
+          "omarchy hyprland monitor scaling 1.5"
+        ],
+        "requires_elevation": false,
+        "notes": "Tagged machine-specific so it is opt-in on a different monitor."
+      },
+      "uninstall": {
+        "supported": true,
+        "method": "command",
+        "commands": [
+          "omarchy hyprland monitor scaling auto"
+        ],
+        "requires_elevation": false,
+        "notes": ""
+      },
+      "check_installed": {
+        "type": "omarchy_default",
+        "target": "internal_monitor_scale",
+        "expected": "1.5"
+      },
+      "paths": [
+        "~/.local/state/omarchy/toggles/hypr/internal-monitor-scale"
+      ],
+      "backup_paths": [],
+      "warnings": [
+        "Hardware-specific setting — review before applying on a different display"
+      ],
+      "stack_ids": []
+    },
+    {
+      "id": "fstab:/mnt/media-nas",
+      "category": "system",
+      "subcategory": "fstab",
+      "name": "fstab nfs: /mnt/media-nas",
+      "description": "nas.example.internal:/exports/media -> /mnt/media-nas (_netdev,noauto,x-systemd.automount)",
+      "portability": "personal",
+      "status": "active",
+      "source": {
+        "type": "etc-fstab"
+      },
+      "reinstall": {
+        "supported": false,
+        "method": "manual",
+        "commands": [
+          "# Add NFS automount line manually to /etc/fstab"
+        ],
+        "requires_elevation": true,
+        "notes": "Omakit never edits /etc/fstab automatically."
+      },
+      "uninstall": {
+        "supported": false,
+        "method": "manual",
+        "commands": [],
+        "requires_elevation": true,
+        "notes": "Remove manually from /etc/fstab and test with findmnt --verify."
+      },
+      "check_installed": {
+        "type": "manual",
+        "target": "/etc/fstab",
+        "expected": "/mnt/media-nas"
+      },
+      "paths": [
+        "/etc/fstab"
+      ],
+      "backup_paths": [],
+      "warnings": [
+        "System /etc/fstab — strictly manual-only to prevent boot issues",
+        "Personal network mount — opt-in on other machines"
+      ],
+      "stack_ids": []
+    }
+  ]
+}
