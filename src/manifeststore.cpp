@@ -225,6 +225,43 @@ QJsonArray serializeStacks(const QList<CompositeStack> &stacks) {
     return arr;
 }
 
+QJsonArray serializePayloadFiles(const QList<PayloadFile> &files, bool forSemanticHash) {
+    QJsonArray arr;
+    for (const PayloadFile &pf : files) {
+        QJsonObject o;
+        o.insert(QStringLiteral("target_path"), pf.targetPath);
+        if (!pf.content.isEmpty())
+            o.insert(QStringLiteral("content"), redactSecrets(pf.content));
+        if (!pf.bundleRelPath.isEmpty() && !forSemanticHash)
+            o.insert(QStringLiteral("bundle_rel_path"), pf.bundleRelPath);
+        o.insert(QStringLiteral("mode"), pf.mode);
+        if (pf.isBinary)
+            o.insert(QStringLiteral("is_binary"), true);
+        arr.append(o);
+    }
+    return arr;
+}
+
+QList<PayloadFile> parsePayloadFiles(const QJsonValue &val) {
+    QList<PayloadFile> out;
+    if (!val.isArray())
+        return out;
+    for (const QJsonValue &el : val.toArray()) {
+        if (!el.isObject())
+            continue;
+        const QJsonObject o = el.toObject();
+        PayloadFile pf;
+        pf.targetPath = o.value(QStringLiteral("target_path")).toString();
+        pf.content = redactSecrets(o.value(QStringLiteral("content")).toString());
+        pf.bundleRelPath = o.value(QStringLiteral("bundle_rel_path")).toString();
+        pf.mode = o.value(QStringLiteral("mode")).toInt(0644);
+        pf.isBinary = o.value(QStringLiteral("is_binary")).toBool(false);
+        if (!pf.targetPath.isEmpty())
+            out.append(pf);
+    }
+    return out;
+}
+
 QJsonObject serializeTimestamps(const CustomizationItem &it) {
     QJsonObject ts;
     if (it.machineCreatedAt.isValid())
@@ -268,6 +305,8 @@ QJsonObject serializeItemObject(const CustomizationItem &it, bool forSemanticHas
         || !it.configDiff.sha256.isEmpty() || !it.configDiff.content.isEmpty()) {
         obj.insert(QStringLiteral("config_diff"), serializeConfigDiff(it.configDiff));
     }
+    if (!it.payloadFiles.isEmpty())
+        obj.insert(QStringLiteral("payload_files"), serializePayloadFiles(it.payloadFiles, forSemanticHash));
     if (!it.details.isEmpty()) {
         QVariantMap detailsCopy = it.details;
         if (forSemanticHash)
@@ -442,6 +481,8 @@ ManifestStore::LoadResult ManifestStore::parseJson(const QByteArray &jsonBytes, 
         it.stackIds = toStringList(io.value(QStringLiteral("stack_ids")));
         if (io.value(QStringLiteral("config_diff")).isObject())
             it.configDiff = parseConfigDiff(io.value(QStringLiteral("config_diff")).toObject());
+        if (io.value(QStringLiteral("payload_files")).isArray())
+            it.payloadFiles = parsePayloadFiles(io.value(QStringLiteral("payload_files")));
         if (io.value(QStringLiteral("details")).isObject())
             it.details = io.value(QStringLiteral("details")).toObject().toVariantMap();
         it.userNote = io.value(QStringLiteral("user_note")).toString();

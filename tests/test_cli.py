@@ -305,6 +305,44 @@ class OmakitCliTests(unittest.TestCase):
         self.assertEqual(refused.returncode, 1)
         self.assertIn("refused non-pacman command", refused.stderr)
 
+    def test_phase3_export_bundle_and_pull_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_json = Path(tmp) / "exported.json"
+            exp = run_omakit("export", str(out_json), "--embed-payloads", "--json")
+            self.assertEqual(exp.returncode, 0, exp.stderr)
+            edata = json.loads(exp.stdout)
+            self.assertTrue(out_json.is_file())
+            self.assertTrue(edata["embed_payloads"])
+            self.assertGreaterEqual(edata["item_count"], 0)
+
+            bundle_path = Path(tmp) / "test.omakit-bundle.tar.zst"
+            bexp = run_omakit("bundle", "export", str(bundle_path), "--json")
+            self.assertEqual(bexp.returncode, 0, bexp.stderr)
+            bdata = json.loads(bexp.stdout)
+            self.assertTrue(bundle_path.is_file())
+            self.assertGreater(bdata["bundle_bytes"], 0)
+
+            binsp = run_omakit("bundle", "inspect", str(bundle_path), "--json")
+            self.assertEqual(binsp.returncode, 0, binsp.stderr)
+            idata = json.loads(binsp.stdout)
+            self.assertEqual(idata["item_count"], bdata["item_count"])
+            self.assertEqual(idata["payload_file_count"], bdata["payload_file_count"])
+
+            bdiff = run_omakit("diff", str(bundle_path), "--json")
+            self.assertEqual(bdiff.returncode, 0, bdiff.stderr)
+            ddata = json.loads(bdiff.stdout)
+            self.assertIn("items", ddata)
+
+            # Pull dry-run & --output against fixture manifest
+            mf = Path(tmp) / "fixture.json"
+            mf.write_text(json.dumps(FIXTURE_MANIFEST), encoding="utf-8")
+            pulled_out = Path(tmp) / "pulled.json"
+            pull_res = run_omakit("pull", str(mf), "--all", "--output", str(pulled_out), "--json")
+            self.assertEqual(pull_res.returncode, 0, pull_res.stderr)
+            pdata = json.loads(pull_res.stdout)
+            self.assertTrue(pdata["wrote_file"])
+            self.assertTrue(pulled_out.is_file())
+
 
 if __name__ == "__main__":
     unittest.main(argv=[sys.argv[0]])

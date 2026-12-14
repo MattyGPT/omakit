@@ -423,6 +423,100 @@ private slots:
         QCOMPARE(queue.succeededCount(), 1);
         QVERIFY(!queue.isRunning());
     }
+
+    void payloadWriteAtomicBackupPermissionsAndSymlinkEscapeGuard() {
+        QTemporaryDir tmp;
+        const auto paths = makeQueuePaths(tmp);
+        QDir().mkpath(paths.homeDir + "/.config/hypr");
+        QDir().mkpath(paths.homeDir + "/.config/omarchy/hooks/theme-set.d");
+
+        const QString existingCfg = paths.homeDir + "/.config/hypr/custom.conf";
+        {
+            QFile f(existingCfg);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("original=1\n");
+        }
+        const QString stockBase = tmp.filePath("stock-foot.ini");
+        {
+            QFile f(stockBase);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("font=mono\nsize=10\n");
+        }
+        const QString patchedTarget = paths.homeDir + "/.config/foot/foot.ini";
+        const QString hookTarget = paths.homeDir + "/.config/omarchy/hooks/theme-set.d/50-sync";
+
+        omakit::ActionStep step;
+        step.id = "step:payload-ok";
+        step.label = "Apply user configs";
+        step.itemId = "config:hypr/custom.conf";
+        step.program = "omakit:write-payload";
+        step.backupPaths = {existingCfg, patchedTarget, hookTarget};
+
+        omakit::PayloadWriteOp op1;
+        op1.targetPath = existingCfg;
+        op1.content = "updated=2\n";
+        op1.mode = 0644;
+
+        omakit::PayloadWriteOp op2;
+        op2.targetPath = hookTarget;
+        op2.content = "#!/bin/sh\necho ok\n";
+        op2.mode = 0755;
+
+        omakit::PayloadWriteOp op3;
+        op3.targetPath = patchedTarget;
+        op3.patchBaseFile = stockBase;
+        op3.unifiedDiff = "--- stock\n+++ user\n@@ -1,2 +1,2 @@\n font=mono\n-size=10\n+size=14\n";
+        op3.mode = 0644;
+
+        step.payloadWrites = {op1, op2, op3};
+
+        omakit::ExecutionQueue queue(paths);
+        QSignalSpy drainedSpy(&queue, &omakit::ExecutionQueue::queueDrained);
+        queue.enqueueStep(step);
+        queue.start();
+        QTRY_COMPARE_WITH_TIMEOUT(drainedSpy.count(), 1, 5000);
+
+        QCOMPARE(queue.succeededCount(), 1);
+        QCOMPARE(queue.failedCount(), 0);
+        QCOMPARE(readFile(existingCfg), QByteArray("updated=2\n"));
+        QCOMPARE(readFile(patchedTarget), QByteArray("font=mono\nsize=14\n"));
+        QCOMPARE(readFile(hookTarget), QByteArray("#!/bin/sh\necho ok\n"));
+        QVERIFY(QFileInfo(hookTarget).permissions() & QFileDevice::ExeOwner);
+
+        // Automatic backup captured the original file before overwrite and restores cleanly!
+        const QString backupId = queue.data(queue.index(0), omakit::ExecutionQueue::BackupIdRole).toString();
+        QVERIFY(!backupId.isEmpty());
+        omakit::BackupManager bmgr(paths);
+        QVERIFY(bmgr.restoreBackup(backupId).ok);
+        QCOMPARE(readFile(existingCfg), QByteArray("original=1\n"));
+
+        // Symlink escape guard: target symlink pointing outside $HOME MUST fail!
+        const QString outsideFile = tmp.filePath("outside-secret.txt");
+        {
+            QFile f(outsideFile);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("untouched\n");
+        }
+        const QString escapeLink = paths.homeDir + "/.config/hypr/escape.conf";
+        QVERIFY(QFile::link(outsideFile, escapeLink));
+
+        omakit::ActionStep evilStep;
+        evilStep.id = "step:payload-escape";
+        evilStep.label = "Escape attempt";
+        evilStep.itemId = "config:hypr/escape.conf";
+        evilStep.program = "omakit:write-payload";
+        omakit::PayloadWriteOp evilOp;
+        evilOp.targetPath = escapeLink;
+        evilOp.content = "pwned\n";
+        evilOp.mode = 0644;
+        evilStep.payloadWrites = {evilOp};
+
+        queue.enqueueStep(evilStep);
+        queue.start();
+        QTRY_COMPARE_WITH_TIMEOUT(drainedSpy.count(), 2, 5000);
+        QCOMPARE(queue.failedCount(), 1);
+        QCOMPARE(readFile(outsideFile), QByteArray("untouched\n"));
+    }
 };
 
 QTEST_MAIN(QueueTests)

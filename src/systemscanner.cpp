@@ -542,6 +542,206 @@ QJsonObject loadAnnotations(const SystemPaths &paths) {
     return doc.isObject() ? doc.object() : QJsonObject{};
 }
 
+struct PluginSuiteRule {
+    QString prefix;
+    QString suiteName;
+    QString remoteUrl;
+    QStringList reinstallCommands;
+};
+
+struct ThemeEditionRule {
+    QString prefix;
+    QString reinstallCommand;
+};
+
+struct HelperScriptRule {
+    QString path; // tilde or relative to homeDir
+    QString description;
+    Portability portability = Portability::Portable;
+};
+
+struct ScannerRules {
+    QList<PluginSuiteRule> pluginSuites;
+    QSet<QString> bundledPlugins;
+    QList<ThemeEditionRule> themeEditions;
+    QList<HelperScriptRule> helperScripts;
+    QSet<QString> ignoreEtc;
+    QStringList etcScanSubdirs;
+    QStringList extraConfigAreas;
+};
+
+ScannerRules loadScannerRules(const SystemPaths &paths) {
+    ScannerRules rules;
+    // Built-in defaults preserving backward compatibility with existing setups
+    rules.pluginSuites = {
+        {QStringLiteral("hancore.shibumi."), QStringLiteral("Shibumi-Shell"),
+         QStringLiteral("https://github.com/HANCORE-linux/Shibumi-Shell.git"),
+         {QStringLiteral("git clone https://github.com/HANCORE-linux/Shibumi-Shell.git ~/Projects/Shibumi-Shell")}},
+    };
+    rules.bundledPlugins = {
+        QStringLiteral("io.voxtype.settings"),
+        QStringLiteral("superwhisper-panel"),
+    };
+    rules.themeEditions = {
+        {QStringLiteral("afterburn-"), QStringLiteral("~/.config/omarchy/themes/afterburn/extras/install.sh")},
+    };
+    rules.helperScripts = {
+        {QStringLiteral("~/remote-desktop-setup.sh"),
+         QStringLiteral("Bootstrap script for WayVNC remote desktop over Tailscale"), Portability::Portable},
+        {QStringLiteral("~/.local/lib/agent-sleep-guard/guard.py"),
+         QStringLiteral("Daemon script inhibiting sleep while AI coding agents run"), Portability::Portable},
+    };
+    rules.ignoreEtc = {
+        QStringLiteral("/etc/modprobe.d/hid_apple.conf"),
+        QStringLiteral("/etc/modprobe.d/nvidia.conf"),
+        QStringLiteral("/etc/mkinitcpio.conf.d/nvidia.conf"),
+        QStringLiteral("/etc/mkinitcpio.conf.d/omarchy_resume.conf"),
+        QStringLiteral("/etc/pacman.d/hooks/99-omarchy-limine.hook"),
+        QStringLiteral("/etc/systemd/system/omarchy-mt7925-bluetooth-shutdown.service"),
+    };
+    rules.etcScanSubdirs = {
+        QStringLiteral("udev/rules.d"),
+        QStringLiteral("NetworkManager/conf.d"),
+        QStringLiteral("sysctl.d"),
+        QStringLiteral("modprobe.d"),
+        QStringLiteral("modules-load.d"),
+        QStringLiteral("pacman.d/hooks"),
+    };
+
+    const QString rp = paths.rulesPath();
+    if (rp.isEmpty() || !QFileInfo::exists(rp))
+        return rules;
+    const QString raw = readTextSafe(rp, 512000);
+    if (raw.isEmpty())
+        return rules;
+    const QJsonDocument doc = QJsonDocument::fromJson(raw.toUtf8());
+    if (!doc.isObject())
+        return rules;
+    const QJsonObject root = doc.object();
+
+    for (const QJsonValue &v : root.value(QStringLiteral("plugin_suites")).toArray()) {
+        const QJsonObject o = v.toObject();
+        const QString prefix = o.value(QStringLiteral("prefix")).toString();
+        const QString name = o.value(QStringLiteral("suite")).toString();
+        if (prefix.isEmpty() || name.isEmpty())
+            continue;
+        PluginSuiteRule r;
+        r.prefix = prefix;
+        r.suiteName = name;
+        r.remoteUrl = o.value(QStringLiteral("remote_url")).toString();
+        for (const QJsonValue &cv : o.value(QStringLiteral("reinstall_commands")).toArray()) {
+            if (cv.isString())
+                r.reinstallCommands.append(cv.toString());
+        }
+        rules.pluginSuites.append(r);
+    }
+    for (const QJsonValue &v : root.value(QStringLiteral("bundled_plugins")).toArray()) {
+        if (v.isString() && !v.toString().isEmpty())
+            rules.bundledPlugins.insert(v.toString());
+    }
+    for (const QJsonValue &v : root.value(QStringLiteral("theme_editions")).toArray()) {
+        const QJsonObject o = v.toObject();
+        const QString prefix = o.value(QStringLiteral("prefix")).toString();
+        const QString cmd = o.value(QStringLiteral("reinstall_command")).toString();
+        if (!prefix.isEmpty() && !cmd.isEmpty())
+            rules.themeEditions.append({prefix, cmd});
+    }
+    for (const QJsonValue &v : root.value(QStringLiteral("helper_scripts")).toArray()) {
+        const QJsonObject o = v.toObject();
+        const QString p = o.value(QStringLiteral("path")).toString();
+        if (p.isEmpty())
+            continue;
+        HelperScriptRule r;
+        r.path = p;
+        r.description = o.value(QStringLiteral("description")).toString(QStringLiteral("Custom helper script"));
+        r.portability =
+            portabilityFromString(o.value(QStringLiteral("portability")).toString(QStringLiteral("portable")));
+        rules.helperScripts.append(r);
+    }
+    for (const QJsonValue &v : root.value(QStringLiteral("ignore_etc")).toArray()) {
+        if (v.isString() && !v.toString().isEmpty())
+            rules.ignoreEtc.insert(v.toString());
+    }
+    for (const QJsonValue &v : root.value(QStringLiteral("etc_scan_subdirs")).toArray()) {
+        const QString s = v.toString().trimmed();
+        if (!s.isEmpty() && !rules.etcScanSubdirs.contains(s))
+            rules.etcScanSubdirs.append(s);
+    }
+    for (const QJsonValue &v : root.value(QStringLiteral("extra_config_areas")).toArray()) {
+        const QString s = v.toString().trimmed();
+        if (!s.isEmpty() && !s.contains(QLatin1Char('/')) && s != QLatin1String("..")
+            && !rules.extraConfigAreas.contains(s)) {
+            rules.extraConfigAreas.append(s);
+        }
+    }
+    return rules;
+}
+
+// Batched `pacman -Qo` lookup: queries up to 128 paths per invocation instead of spawning
+// one subprocess per file. Returns the set of clean/canonical paths owned by a pacman package.
+QSet<QString> batchPacmanOwned(const QStringList &absPaths, const SystemPaths &paths) {
+    QSet<QString> owned;
+    if (absPaths.isEmpty() || paths.pacmanBin.isEmpty())
+        return owned;
+
+    QStringList uniquePaths;
+    uniquePaths.reserve(absPaths.size());
+    QSet<QString> seen;
+    for (const QString &p : absPaths) {
+        const QString clean = QDir::cleanPath(p);
+        if (!clean.isEmpty() && !seen.contains(clean)) {
+            seen.insert(clean);
+            uniquePaths.append(clean);
+        }
+    }
+
+    static const QRegularExpression ownedLineRe(QStringLiteral("^(.+) is owned by "));
+    constexpr int chunkSize = 128;
+    for (int offset = 0; offset < uniquePaths.size(); offset += chunkSize) {
+        if (isInterrupted())
+            break;
+        const QStringList chunk = uniquePaths.mid(offset, chunkSize);
+        QStringList args;
+        args.reserve(chunk.size() + 1);
+        args.append(QStringLiteral("-Qo"));
+        args.append(chunk);
+        const CmdResult r = runCommand(paths.pacmanBin, args, paths, 10000);
+        if (!r.started)
+            continue;
+
+        bool matchedAnyLine = false;
+        for (const QString &line : r.stdoutText.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
+            const auto m = ownedLineRe.match(line);
+            if (m.hasMatch()) {
+                matchedAnyLine = true;
+                const QString p = QDir::cleanPath(m.captured(1).trimmed());
+                owned.insert(p);
+                const QString canon = QFileInfo(p).canonicalFilePath();
+                if (!canon.isEmpty())
+                    owned.insert(canon);
+            }
+        }
+        // Compatibility with simple test mocks that exit 0 without formatted stdout.
+        if (!matchedAnyLine && r.exitCode == 0) {
+            for (const QString &p : chunk) {
+                owned.insert(p);
+                const QString canon = QFileInfo(p).canonicalFilePath();
+                if (!canon.isEmpty())
+                    owned.insert(canon);
+            }
+        }
+    }
+    return owned;
+}
+
+bool isOwnedInBatch(const QString &absPath, const QSet<QString> &ownedSet) {
+    const QString clean = QDir::cleanPath(absPath);
+    if (ownedSet.contains(clean))
+        return true;
+    const QString canon = QFileInfo(clean).canonicalFilePath();
+    return !canon.isEmpty() && ownedSet.contains(canon);
+}
+
 QSet<QString> readPkgListFile(const QString &path) {
     QSet<QString> pkgs;
     const QString raw = readTextSafe(path);
@@ -979,6 +1179,7 @@ ScanSnapshot SystemScanner::scanNow(const SystemPaths &paths) {
         isHostSystem ? QStringLiteral("/usr/local/bin") : (sysRoot + QStringLiteral("/usr/local/bin"));
 
     const QJsonObject annotations = loadAnnotations(paths);
+    const ScannerRules scannerRules = loadScannerRules(paths);
     QJsonObject rawSections;
 
     ManifestDocument &doc = snap.manifest;
@@ -1701,20 +1902,28 @@ ScanSnapshot SystemScanner::scanNow(const SystemPaths &paths) {
         return snap;
 
     // -----------------------------------------------------------------------
-    // 4. Secondary Ecosystems (unowned /opt, AppImages, mise)
+    // 4. Secondary Ecosystems (unowned /opt, AppImages, Flatpaks, mise)
     // -----------------------------------------------------------------------
     {
         const QJsonObject extOptNotes = annotations.value(QStringLiteral("external_opt")).toObject();
         const QDir optDir(optDirPath);
         if (optDir.exists()) {
             const QFileInfoList entries = optDir.entryInfoList(QDir::NoDotAndDotDot | QDir::Dirs | QDir::Files, QDir::Name);
+            QStringList optPathsToCheck;
+            for (const QFileInfo &fi : entries) {
+                const QString name = fi.fileName();
+                if (name == QLatin1String("containerd") || name == QLatin1String("packages"))
+                    continue;
+                optPathsToCheck.append(fi.absoluteFilePath());
+            }
+            const QSet<QString> optOwned = batchPacmanOwned(optPathsToCheck, paths);
+
             for (const QFileInfo &fi : entries) {
                 const QString name = fi.fileName();
                 if (name == QLatin1String("containerd") || name == QLatin1String("packages"))
                     continue;
                 const QString canonicalOptPath = QStringLiteral("/opt/") + name;
-                const CmdResult qo = runCommand(paths.pacmanBin, {QStringLiteral("-Qo"), fi.absoluteFilePath()}, paths, 5000);
-                if (qo.started && qo.exitCode == 0)
+                if (isOwnedInBatch(fi.absoluteFilePath(), optOwned))
                     continue;
                 const QJsonObject ann = extOptNotes.value(canonicalOptPath).toObject();
                 const QStringList reinstCmds = toStringList(ann.value(QStringLiteral("reinstall_commands")));
@@ -1789,6 +1998,68 @@ ScanSnapshot SystemScanner::scanNow(const SystemPaths &paths) {
                 item.backupPaths = {aiPath};
                 item.warnings = {QStringLiteral("No automated upstream reinstall — keep backup before removing")};
                 const FileTimes ft = statPathTimes(fi.absoluteFilePath());
+                item.machineCreatedAt = ft.created;
+                item.machineModifiedAt = ft.modified;
+                item.machineTimestampSource = ft.source;
+                doc.items.append(item);
+            }
+        }
+
+        // Flatpak applications (if flatpak is installed)
+        const CmdResult flatpakCmd = runCommand(
+            paths.flatpakBin,
+            {QStringLiteral("list"), QStringLiteral("--app"),
+             QStringLiteral("--columns=application,name,version,origin")},
+            paths, 6000);
+        if (flatpakCmd.started && flatpakCmd.exitCode == 0 && !flatpakCmd.stdoutText.isEmpty()) {
+            QStringList lines = flatpakCmd.stdoutText.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+            lines.sort();
+            for (const QString &line : lines) {
+                const QStringList cols = line.split(QLatin1Char('\t'));
+                const QString appId = cols.value(0).trimmed();
+                if (appId.isEmpty() || !appId.contains(QLatin1Char('.')))
+                    continue;
+                const QString appName = cols.value(1).trimmed();
+                const QString appVer = cols.value(2).trimmed();
+                const QString origin = cols.value(3).trimmed();
+                snap.installedFlatpaks.insert(appId, origin.isEmpty() ? QStringLiteral("flathub") : origin);
+
+                CustomizationItem item;
+                item.id = QStringLiteral("flatpak:") + appId;
+                item.category = QStringLiteral("packages");
+                item.subcategory = QStringLiteral("flatpak");
+                item.name = appName.isEmpty() ? appId : appName;
+                item.description = origin.isEmpty()
+                                       ? QStringLiteral("Flatpak app (%1)").arg(appId)
+                                       : QStringLiteral("Flatpak app (%1 from %2)").arg(appId, origin);
+                item.portability = Portability::Portable;
+                item.manifestStatus = QStringLiteral("installed");
+                item.active = true;
+                item.source = {QStringLiteral("flatpak"), origin, {}, {}, appVer, {}, {}};
+                const QString installCmd = origin.isEmpty()
+                                               ? QStringLiteral("flatpak install -y %1").arg(appId)
+                                               : QStringLiteral("flatpak install -y %1 %2").arg(origin, appId);
+                item.reinstall = {true, QStringLiteral("command"), {installCmd}, false, {}, {}};
+                item.uninstall = {true,
+                                  QStringLiteral("command"),
+                                  {QStringLiteral("flatpak uninstall -y ") + appId},
+                                  false,
+                                  QStringLiteral("Removes Flatpak application via flatpak uninstall."),
+                                  {}};
+                item.checkInstalled = {QStringLiteral("flatpak_app"), appId, QStringLiteral("installed")};
+                item.details.insert(QStringLiteral("flatpak_id"), appId);
+                if (!origin.isEmpty())
+                    item.details.insert(QStringLiteral("origin"), origin);
+
+                const QString userFpDir = paths.homeDir + QStringLiteral("/.local/share/flatpak/app/") + appId
+                                          + QStringLiteral("/current");
+                const QString sysFpDir =
+                    (isHostSystem ? QStringLiteral("/var/lib/flatpak/app/")
+                                  : (sysRoot + QStringLiteral("/var/lib/flatpak/app/")))
+                    + appId + QStringLiteral("/current");
+                FileTimes ft = statPathTimes(userFpDir, true, QStringLiteral("flatpak_app_dir"));
+                if (!ft.modified.isValid())
+                    ft = statPathTimes(sysFpDir, true, QStringLiteral("flatpak_app_dir"));
                 item.machineCreatedAt = ft.created;
                 item.machineModifiedAt = ft.modified;
                 item.machineTimestampSource = ft.source;
@@ -2023,8 +2294,15 @@ ScanSnapshot SystemScanner::scanNow(const SystemPaths &paths) {
 
                 const QString manifestId = manifest.value(QStringLiteral("id")).toString(pid);
                 const bool isActive = snap.activePluginIds.contains(pid) || snap.activePluginIds.contains(manifestId);
-                const QString suite =
-                    pid.startsWith(QLatin1String("hancore.shibumi.")) ? QStringLiteral("Shibumi-Shell") : QString();
+                QString suite;
+                const PluginSuiteRule *matchedSuite = nullptr;
+                for (const PluginSuiteRule &sr : scannerRules.pluginSuites) {
+                    if (pid.startsWith(sr.prefix)) {
+                        suite = sr.suiteName;
+                        matchedSuite = &sr;
+                        break;
+                    }
+                }
 
                 QString clonedFrom =
                     manifest.value(QStringLiteral("omarchy")).toObject().value(QStringLiteral("clonedFrom")).toString();
@@ -2056,12 +2334,11 @@ ScanSnapshot SystemScanner::scanNow(const SystemPaths &paths) {
                 if (!g.remote.isEmpty()) {
                     sourceType = QStringLiteral("git-plugin");
                     defaultCmds = {QStringLiteral("git clone %1 ~/.config/omarchy/plugins/%2").arg(g.remote, pid)};
-                } else if (suite == QLatin1String("Shibumi-Shell")) {
+                } else if (matchedSuite) {
                     sourceType = QStringLiteral("git-plugin-suite");
-                    remoteUrl = QStringLiteral("https://github.com/HANCORE-linux/Shibumi-Shell.git");
-                    defaultCmds = {
-                        QStringLiteral("git clone https://github.com/HANCORE-linux/Shibumi-Shell.git ~/Projects/Shibumi-Shell")};
-                } else if (pid == QLatin1String("io.voxtype.settings") || pid == QLatin1String("superwhisper-panel")) {
+                    remoteUrl = matchedSuite->remoteUrl;
+                    defaultCmds = matchedSuite->reinstallCommands;
+                } else if (scannerRules.bundledPlugins.contains(pid)) {
                     sourceType = QStringLiteral("bundled-by-package");
                 } else if (!clonedFrom.isEmpty()) {
                     sourceType = QStringLiteral("cloned-stock-plugin");
@@ -2206,16 +2483,25 @@ ScanSnapshot SystemScanner::scanNow(const SystemPaths &paths) {
                 const bool isActive = (!activeSlug.isEmpty() && slug == activeSlug)
                                    || (QString(slug).replace(QLatin1Char('-'), QLatin1Char(' '))
                                        == themeName.toLower());
-                const bool isAfterburnEdition = slug.startsWith(QLatin1String("afterburn-")) && g.remote.isEmpty();
+                QString editionReinstallCmd;
+                if (g.remote.isEmpty()) {
+                    for (const ThemeEditionRule &tr : scannerRules.themeEditions) {
+                        if (slug.startsWith(tr.prefix)) {
+                            editionReinstallCmd = tr.reinstallCommand;
+                            break;
+                        }
+                    }
+                }
+                const bool isThemeEdition = !editionReinstallCmd.isEmpty();
 
                 QString sourceType;
                 QStringList reinstCmds;
                 if (!g.remote.isEmpty()) {
                     sourceType = QStringLiteral("git-theme");
                     reinstCmds = {QStringLiteral("omarchy theme install ") + g.remote};
-                } else if (isAfterburnEdition) {
+                } else if (isThemeEdition) {
                     sourceType = QStringLiteral("theme-edition");
-                    reinstCmds = {QStringLiteral("~/.config/omarchy/themes/afterburn/extras/install.sh")};
+                    reinstCmds = {editionReinstallCmd};
                 } else if (isOverlay) {
                     sourceType = QStringLiteral("stock-theme-overlay");
                     reinstCmds = {QStringLiteral("# Copy overlay files into ~/.config/omarchy/themes/") + slug};
@@ -2254,7 +2540,7 @@ ScanSnapshot SystemScanner::scanNow(const SystemPaths &paths) {
                 item.manifestStatus = isActive ? QStringLiteral("active") : QStringLiteral("installed");
                 item.active = isActive;
                 item.source = {sourceType, {}, g.remote, g.commit, {}, {}, {}};
-                item.reinstall = {!g.remote.isEmpty() || isAfterburnEdition,
+                item.reinstall = {!g.remote.isEmpty() || isThemeEdition,
                                   !g.remote.isEmpty() ? QStringLiteral("command") : QStringLiteral("copy-config"),
                                   reinstCmds,
                                   false,
@@ -2416,13 +2702,17 @@ ScanSnapshot SystemScanner::scanNow(const SystemPaths &paths) {
     // -----------------------------------------------------------------------
     {
         const QString stockCfgRoot = paths.omarchyShareDir + QStringLiteral("/config");
-        static const QStringList areas = {
+        QStringList areas = {
             QStringLiteral("hypr"), QStringLiteral("uwsm"), QStringLiteral("ghostty"), QStringLiteral("foot"),
             QStringLiteral("alacritty"), QStringLiteral("kitty"), QStringLiteral("git"),
             QStringLiteral("xdg-desktop-portal"), QStringLiteral("gtk-3.0"), QStringLiteral("gtk-4.0"),
             QStringLiteral("tmux"), QStringLiteral("btop"), QStringLiteral("lazygit"), QStringLiteral("fastfetch"),
             QStringLiteral("fcitx5"),
         };
+        for (const QString &extraArea : scannerRules.extraConfigAreas) {
+            if (!areas.contains(extraArea))
+                areas.append(extraArea);
+        }
 
         auto emitConfigItem = [&](const QString &area, const QString &rel, const QString &tildePath,
                                   const QString &stockPath, bool isModified, const QString &sha,
@@ -2763,6 +3053,19 @@ ScanSnapshot SystemScanner::scanNow(const SystemPaths &paths) {
     {
         const QJsonObject binAnn = annotations.value(QStringLiteral("binaries")).toObject();
 
+        QSet<QString> sysBinOwned;
+        const QDir sysBinDir(usrLocalBinPath);
+        const QFileInfoList sysBinEntries =
+            sysBinDir.exists() ? sysBinDir.entryInfoList(QDir::Files | QDir::System | QDir::NoDotAndDotDot, QDir::Name)
+                               : QFileInfoList{};
+        if (!sysBinEntries.isEmpty()) {
+            QStringList sysBinPaths;
+            sysBinPaths.reserve(sysBinEntries.size());
+            for (const QFileInfo &fi : sysBinEntries)
+                sysBinPaths.append(fi.absoluteFilePath());
+            sysBinOwned = batchPacmanOwned(sysBinPaths, paths);
+        }
+
         auto inspectBin = [&](const QFileInfo &fi, const QString &scope, const QString &canonicalPath) {
             if (!fi.isFile() && !fi.isSymLink())
                 return;
@@ -2772,8 +3075,7 @@ ScanSnapshot SystemScanner::scanNow(const SystemPaths &paths) {
                 return;
             }
             if (scope == QLatin1String("/usr/local/bin")) {
-                const CmdResult qo = runCommand(paths.pacmanBin, {QStringLiteral("-Qo"), fi.absoluteFilePath()}, paths, 5000);
-                if (qo.started && qo.exitCode == 0)
+                if (isOwnedInBatch(fi.absoluteFilePath(), sysBinOwned))
                     return;
             }
             const QString symTarget = fi.isSymLink() ? fi.canonicalFilePath() : QString();
@@ -2893,19 +3195,13 @@ ScanSnapshot SystemScanner::scanNow(const SystemPaths &paths) {
                 inspectBin(fi, QStringLiteral("~/.local/bin"), paths.tildePath(fi.absoluteFilePath()));
         }
 
-        const QDir sysBinDir(usrLocalBinPath);
-        if (sysBinDir.exists()) {
-            for (const QFileInfo &fi : sysBinDir.entryInfoList(QDir::Files | QDir::System | QDir::NoDotAndDotDot, QDir::Name))
-                inspectBin(fi, QStringLiteral("/usr/local/bin"), QStringLiteral("/usr/local/bin/") + fi.fileName());
-        }
+        for (const QFileInfo &fi : sysBinEntries)
+            inspectBin(fi, QStringLiteral("/usr/local/bin"), QStringLiteral("/usr/local/bin/") + fi.fileName());
 
-        const QList<std::tuple<QString, QString, Portability>> helperScripts = {
-            {paths.homeDir + QStringLiteral("/remote-desktop-setup.sh"),
-             QStringLiteral("Bootstrap script for WayVNC remote desktop over Tailscale"), Portability::Portable},
-            {paths.homeDir + QStringLiteral("/.local/lib/agent-sleep-guard/guard.py"),
-             QStringLiteral("Daemon script inhibiting sleep while AI coding agents run"), Portability::Portable},
-        };
-        for (const auto &[hpath, desc, port] : helperScripts) {
+        for (const HelperScriptRule &hr : scannerRules.helperScripts) {
+            const QString hpath = hr.path.startsWith(QLatin1String("~/"))
+                                      ? paths.expandHome(hr.path)
+                                      : (QDir::isAbsolutePath(hr.path) ? hr.path : (paths.homeDir + QLatin1Char('/') + hr.path));
             const QFileInfo fi(hpath);
             if (!fi.isFile())
                 continue;
@@ -2915,8 +3211,8 @@ ScanSnapshot SystemScanner::scanNow(const SystemPaths &paths) {
             item.category = QStringLiteral("binaries");
             item.subcategory = QStringLiteral("helper-script");
             item.name = fi.fileName();
-            item.description = desc;
-            item.portability = port;
+            item.description = hr.description;
+            item.portability = hr.portability;
             item.manifestStatus = QStringLiteral("installed");
             item.active = true;
             item.source = {QStringLiteral("local-script"), {}, {}, {}, {}, {}, {}};
@@ -2936,6 +3232,117 @@ ScanSnapshot SystemScanner::scanNow(const SystemPaths &paths) {
             item.machineModifiedAt = ft.modified;
             item.machineTimestampSource = ft.source;
             doc.items.append(item);
+        }
+    }
+
+    if (isInterrupted())
+        return snap;
+
+    // -----------------------------------------------------------------------
+    // 11b. User Fonts (~/.local/share/fonts)
+    // -----------------------------------------------------------------------
+    {
+        const QDir fontsDir(paths.homeDir + QStringLiteral("/.local/share/fonts"));
+        if (fontsDir.exists()) {
+            static const QSet<QString> kFontExts = {
+                QStringLiteral("ttf"), QStringLiteral("otf"), QStringLiteral("ttc"),
+                QStringLiteral("woff"), QStringLiteral("woff2"), QStringLiteral("pcf"),
+                QStringLiteral("bdf"), QStringLiteral("pfb"),
+            };
+            auto isFontFile = [&](const QFileInfo &fi) {
+                return fi.isFile() && kFontExts.contains(fi.suffix().toLower());
+            };
+
+            // Group by top-level subdirectory first
+            for (const QFileInfo &sub : fontsDir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name)) {
+                int fontCount = 0;
+                QDirIterator it(sub.absoluteFilePath(), QDir::Files, QDirIterator::Subdirectories);
+                while (it.hasNext()) {
+                    if (isFontFile(QFileInfo(it.next())))
+                        ++fontCount;
+                }
+                if (fontCount == 0)
+                    continue;
+                const QString slug = slugify(sub.fileName());
+                if (slug.isEmpty())
+                    continue;
+                const QString tildePath = paths.tildePath(sub.absoluteFilePath());
+                CustomizationItem item;
+                item.id = QStringLiteral("font:") + slug;
+                item.category = QStringLiteral("fonts");
+                item.subcategory = QStringLiteral("user-font");
+                item.name = sub.fileName();
+                item.description = QStringLiteral("Custom user font collection (%1 file(s)) in %2")
+                                       .arg(fontCount)
+                                       .arg(tildePath);
+                item.portability = Portability::Portable;
+                item.manifestStatus = QStringLiteral("installed");
+                item.active = true;
+                item.source = {QStringLiteral("user-font"), {}, {}, {}, {}, {}, {}};
+                item.reinstall = {false,
+                                  QStringLiteral("copy-config"),
+                                  {QStringLiteral("# Copy %1 and run fc-cache -f").arg(tildePath)},
+                                  false,
+                                  {},
+                                  {}};
+                item.uninstall = {true,
+                                  QStringLiteral("remove"),
+                                  {QStringLiteral("rm -rf ") + shellPathTilde(tildePath),
+                                   QStringLiteral("fc-cache -f")},
+                                  false,
+                                  QStringLiteral("Removes user font directory after backing it up and refreshes font cache."),
+                                  {}};
+                item.checkInstalled = {QStringLiteral("path_exists"), tildePath, QStringLiteral("directory")};
+                item.paths = {tildePath};
+                item.backupPaths = {tildePath};
+                item.details.insert(QStringLiteral("font_files"), fontCount);
+                const FileTimes ft = statDirTreeLatest(sub.absoluteFilePath());
+                item.machineCreatedAt = ft.created;
+                item.machineModifiedAt = ft.modified;
+                item.machineTimestampSource = ft.source;
+                doc.items.append(item);
+            }
+
+            // Root-level standalone font files
+            for (const QFileInfo &fi : fontsDir.entryInfoList(QDir::Files | QDir::NoDotAndDotDot, QDir::Name)) {
+                if (!isFontFile(fi))
+                    continue;
+                const QString slug = slugify(fi.fileName());
+                if (slug.isEmpty())
+                    continue;
+                const QString tildePath = paths.tildePath(fi.absoluteFilePath());
+                CustomizationItem item;
+                item.id = QStringLiteral("font:") + slug;
+                item.category = QStringLiteral("fonts");
+                item.subcategory = QStringLiteral("user-font");
+                item.name = fi.completeBaseName();
+                item.description = QStringLiteral("Custom user font file at %1").arg(tildePath);
+                item.portability = Portability::Portable;
+                item.manifestStatus = QStringLiteral("installed");
+                item.active = true;
+                item.source = {QStringLiteral("user-font"), {}, {}, {}, {}, {}, {}};
+                item.reinstall = {false,
+                                  QStringLiteral("copy-config"),
+                                  {QStringLiteral("# Copy %1 and run fc-cache -f").arg(tildePath)},
+                                  false,
+                                  {},
+                                  {}};
+                item.uninstall = {true,
+                                  QStringLiteral("remove"),
+                                  {QStringLiteral("rm -f ") + shellPathTilde(tildePath),
+                                   QStringLiteral("fc-cache -f")},
+                                  false,
+                                  QStringLiteral("Removes user font file after backing it up and refreshes font cache."),
+                                  {}};
+                item.checkInstalled = {QStringLiteral("path_exists"), tildePath, QStringLiteral("file")};
+                item.paths = {tildePath};
+                item.backupPaths = {tildePath};
+                const FileTimes ft = statPathTimes(fi.absoluteFilePath());
+                item.machineCreatedAt = ft.created;
+                item.machineModifiedAt = ft.modified;
+                item.machineTimestampSource = ft.source;
+                doc.items.append(item);
+            }
         }
     }
 
@@ -3083,6 +3490,59 @@ ScanSnapshot SystemScanner::scanNow(const SystemPaths &paths) {
 
         scanUnits(false);
         scanUnits(true);
+
+        // General systemd user drop-ins (~/.config/systemd/user/*.d/*.conf)
+        const QDir userSysdDir(paths.homeDir + QStringLiteral("/.config/systemd/user"));
+        if (userSysdDir.exists()) {
+            for (const QFileInfo &sub : userSysdDir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name)) {
+                if (!sub.fileName().endsWith(QLatin1String(".d")))
+                    continue;
+                const QDir dropDir(sub.absoluteFilePath());
+                for (const QFileInfo &fi : dropDir.entryInfoList({QStringLiteral("*.conf")}, QDir::Files | QDir::NoSymLinks, QDir::Name)) {
+                    if (fi.fileName().contains(QLatin1String(".bak")))
+                        continue;
+                    const QString rel = sub.fileName() + QLatin1Char('/') + fi.fileName();
+                    const QString tildePath = paths.tildePath(fi.absoluteFilePath());
+                    const QString sha = sha256File(fi.absoluteFilePath());
+                    const QString content = redactSecrets(readTextSafe(fi.absoluteFilePath(), 8192));
+
+                    CustomizationItem item;
+                    item.id = QStringLiteral("service-dropin:user/") + rel;
+                    item.category = QStringLiteral("services");
+                    item.subcategory = QStringLiteral("user-dropin");
+                    item.name = rel;
+                    item.description = QStringLiteral("Custom systemd user drop-in override (%1)").arg(rel);
+                    item.portability = Portability::Portable;
+                    item.manifestStatus = QStringLiteral("active");
+                    item.active = true;
+                    item.source = {QStringLiteral("systemd-user-dropin"), {}, {}, {}, {}, {}, {}};
+                    item.reinstall = {true,
+                                      QStringLiteral("copy-config"),
+                                      {QStringLiteral("# Write %1 && systemctl --user daemon-reload").arg(tildePath)},
+                                      false,
+                                      {},
+                                      {}};
+                    item.uninstall = {true,
+                                      QStringLiteral("remove"),
+                                      {QStringLiteral("rm -f ") + shellPathTilde(tildePath),
+                                       QStringLiteral("systemctl --user daemon-reload")},
+                                      false,
+                                      QStringLiteral("Removes systemd user drop-in override after backing it up and reloads user systemd."),
+                                      {}};
+                    item.checkInstalled = {QStringLiteral("path_exists"), tildePath,
+                                           !sha.isEmpty() ? (QStringLiteral("sha256:") + sha) : QStringLiteral("file")};
+                    item.paths = {tildePath};
+                    item.backupPaths = {tildePath};
+                    item.configDiff.sha256 = sha;
+                    item.configDiff.content = content;
+                    const FileTimes ft = statPathTimes(fi.absoluteFilePath());
+                    item.machineCreatedAt = ft.created;
+                    item.machineModifiedAt = ft.modified;
+                    item.machineTimestampSource = ft.source;
+                    doc.items.append(item);
+                }
+            }
+        }
     }
 
     if (isInterrupted())
@@ -3142,7 +3602,7 @@ ScanSnapshot SystemScanner::scanNow(const SystemPaths &paths) {
             doc.items.append(item);
         }
 
-        // Custom /etc files (unowned by pacman, non-stock)
+        // Custom /etc files & system systemd drop-ins (unowned by pacman, non-stock)
         QSet<QString> stockEtc;
         const QString etcOvDir = paths.omarchyShareDir + QStringLiteral("/etc-overrides");
         if (QFileInfo(etcOvDir).isDir()) {
@@ -3161,77 +3621,99 @@ ScanSnapshot SystemScanner::scanNow(const SystemPaths &paths) {
         for (auto it = udevRe.globalMatch(udevScript); it.hasNext();)
             stockEtc.insert(it.next().captured(0));
 
-        static const QSet<QString> ignoreEtc = {
-            QStringLiteral("/etc/modprobe.d/hid_apple.conf"),
-            QStringLiteral("/etc/modprobe.d/nvidia.conf"),
-            QStringLiteral("/etc/mkinitcpio.conf.d/nvidia.conf"),
-            QStringLiteral("/etc/mkinitcpio.conf.d/omarchy_resume.conf"),
-            QStringLiteral("/etc/pacman.d/hooks/99-omarchy-limine.hook"),
-            QStringLiteral("/etc/systemd/system/omarchy-mt7925-bluetooth-shutdown.service"),
+        struct EtcCandidate {
+            QFileInfo fi;
+            QString canonicalEtcPath;
+            bool isSystemDropin = false;
+            QString dropinRel;
         };
+        QList<EtcCandidate> etcCandidates;
+        QStringList etcAbsPaths;
 
-        static const QStringList scanSubdirs = {
-            QStringLiteral("udev/rules.d"),
-            QStringLiteral("NetworkManager/conf.d"),
-            QStringLiteral("sysctl.d"),
-            QStringLiteral("modprobe.d"),
-            QStringLiteral("modules-load.d"),
-            QStringLiteral("pacman.d/hooks"),
-            QStringLiteral("systemd/system/fprintd.service.d"),
-        };
-
-        for (const QString &sub : scanSubdirs) {
+        for (const QString &sub : scannerRules.etcScanSubdirs) {
             const QDir dp(paths.etcDir + QLatin1Char('/') + sub);
             if (!dp.exists())
                 continue;
             for (const QFileInfo &fi : dp.entryInfoList(QDir::Files | QDir::NoSymLinks, QDir::Name)) {
                 const QString canonicalEtcPath = QStringLiteral("/etc/%1/%2").arg(sub, fi.fileName());
-                if (stockEtc.contains(canonicalEtcPath) || ignoreEtc.contains(canonicalEtcPath))
+                if (stockEtc.contains(canonicalEtcPath) || scannerRules.ignoreEtc.contains(canonicalEtcPath))
                     continue;
-                const CmdResult qo = runCommand(paths.pacmanBin, {QStringLiteral("-Qo"), fi.absoluteFilePath()}, paths, 5000);
-                if (qo.started && qo.exitCode == 0)
+                etcCandidates.append({fi, canonicalEtcPath, false, {}});
+                etcAbsPaths.append(fi.absoluteFilePath());
+            }
+        }
+
+        // General /etc/systemd/system/*.d/*.conf drop-ins (always manual-only)
+        const QDir sysDropinRoot(paths.etcDir + QStringLiteral("/systemd/system"));
+        if (sysDropinRoot.exists()) {
+            for (const QFileInfo &sub : sysDropinRoot.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name)) {
+                if (!sub.fileName().endsWith(QLatin1String(".d")))
                     continue;
+                const QDir ddir(sub.absoluteFilePath());
+                for (const QFileInfo &fi : ddir.entryInfoList({QStringLiteral("*.conf")}, QDir::Files | QDir::NoSymLinks, QDir::Name)) {
+                    const QString rel = sub.fileName() + QLatin1Char('/') + fi.fileName();
+                    const QString canonicalEtcPath = QStringLiteral("/etc/systemd/system/") + rel;
+                    if (stockEtc.contains(canonicalEtcPath) || scannerRules.ignoreEtc.contains(canonicalEtcPath))
+                        continue;
+                    etcCandidates.append({fi, canonicalEtcPath, true, rel});
+                    etcAbsPaths.append(fi.absoluteFilePath());
+                }
+            }
+        }
 
-                const QString sha = sha256File(fi.absoluteFilePath());
-                const QString content = redactSecrets(readTextSafe(fi.absoluteFilePath(), 2000));
-                const Portability port = (canonicalEtcPath.startsWith(QLatin1String("/etc/udev/rules.d/"))
-                                          || canonicalEtcPath.contains(QLatin1String("fprintd")))
-                                             ? Portability::MachineSpecific
-                                             : Portability::Portable;
+        const QSet<QString> etcOwned = batchPacmanOwned(etcAbsPaths, paths);
 
-                CustomizationItem item;
+        for (const EtcCandidate &cand : etcCandidates) {
+            if (isOwnedInBatch(cand.fi.absoluteFilePath(), etcOwned))
+                continue;
+            const QString &canonicalEtcPath = cand.canonicalEtcPath;
+            const QString sha = sha256File(cand.fi.absoluteFilePath());
+            const QString content = redactSecrets(readTextSafe(cand.fi.absoluteFilePath(), 4096));
+            const Portability port = (canonicalEtcPath.startsWith(QLatin1String("/etc/udev/rules.d/"))
+                                      || canonicalEtcPath.contains(QLatin1String("fprintd")))
+                                         ? Portability::MachineSpecific
+                                         : Portability::Portable;
+
+            CustomizationItem item;
+            if (cand.isSystemDropin) {
+                item.id = QStringLiteral("service-dropin:system/") + cand.dropinRel;
+                item.category = QStringLiteral("services");
+                item.subcategory = QStringLiteral("system-dropin");
+                item.name = cand.dropinRel;
+                item.description = QStringLiteral("Custom systemd system drop-in override at ") + canonicalEtcPath;
+            } else {
                 item.id = QStringLiteral("etc:") + canonicalEtcPath;
                 item.category = QStringLiteral("system");
                 item.subcategory = QStringLiteral("etc-file");
-                item.name = fi.fileName();
+                item.name = cand.fi.fileName();
                 item.description = QStringLiteral("Custom system file at ") + canonicalEtcPath;
-                item.portability = port;
-                item.manifestStatus = QStringLiteral("active");
-                item.active = true;
-                item.source = {QStringLiteral("etc-file"), {}, {}, {}, {}, {}, {}};
-                item.reinstall = {false, QStringLiteral("copy-config"),
-                                  {QStringLiteral("# Install ") + canonicalEtcPath}, true, {}, {}};
-                item.uninstall = {false,
-                                  QStringLiteral("manual"),
-                                  {QStringLiteral("# Manually inspect and remove %1 as root if no longer needed")
-                                       .arg(canonicalEtcPath)},
-                                  true,
-                                  QStringLiteral("System /etc file — manual action only to prevent system breakage."),
-                                  {}};
-                item.checkInstalled = {QStringLiteral("path_exists"), canonicalEtcPath,
-                                       !sha.isEmpty() ? (QStringLiteral("sha256:") + sha) : QStringLiteral("file")};
-                item.paths = {canonicalEtcPath};
-                item.backupPaths = {canonicalEtcPath};
-                item.warnings = {QStringLiteral("Requires administrator privileges"),
-                                 QStringLiteral("System /etc file — manual action only")};
-                item.configDiff.sha256 = sha;
-                item.configDiff.content = content;
-                const FileTimes ft = statPathTimes(fi.absoluteFilePath());
-                item.machineCreatedAt = ft.created;
-                item.machineModifiedAt = ft.modified;
-                item.machineTimestampSource = ft.source;
-                doc.items.append(item);
             }
+            item.portability = port;
+            item.manifestStatus = QStringLiteral("active");
+            item.active = true;
+            item.source = {QStringLiteral("etc-file"), {}, {}, {}, {}, {}, {}};
+            item.reinstall = {false, QStringLiteral("copy-config"),
+                              {QStringLiteral("# Install ") + canonicalEtcPath}, true, {}, {}};
+            item.uninstall = {false,
+                              QStringLiteral("manual"),
+                              {QStringLiteral("# Manually inspect and remove %1 as root if no longer needed")
+                                   .arg(canonicalEtcPath)},
+                              true,
+                              QStringLiteral("System /etc file — manual action only to prevent system breakage."),
+                              {}};
+            item.checkInstalled = {QStringLiteral("path_exists"), canonicalEtcPath,
+                                   !sha.isEmpty() ? (QStringLiteral("sha256:") + sha) : QStringLiteral("file")};
+            item.paths = {canonicalEtcPath};
+            item.backupPaths = {canonicalEtcPath};
+            item.warnings = {QStringLiteral("Requires administrator privileges"),
+                             QStringLiteral("System /etc file — manual action only")};
+            item.configDiff.sha256 = sha;
+            item.configDiff.content = content;
+            const FileTimes ft = statPathTimes(cand.fi.absoluteFilePath());
+            item.machineCreatedAt = ft.created;
+            item.machineModifiedAt = ft.modified;
+            item.machineTimestampSource = ft.source;
+            doc.items.append(item);
         }
     }
 

@@ -2,6 +2,7 @@
 
 #include "actionplanner.h"
 #include "backupmanager.h"
+#include "bundlemanager.h"
 #include "itemmodel.h"
 #include "livereconciler.h"
 #include "manifeststore.h"
@@ -22,16 +23,28 @@
 namespace omakit {
 namespace {
 
+struct ScopedTempDirCleanup {
+    QString dir;
+    ~ScopedTempDirCleanup() {
+        if (!dir.isEmpty())
+            QDir(dir).removeRecursively();
+    }
+};
+
 void printUsage(QTextStream &out) {
     out << "Omakit — inspect, recreate, and safely revert Omarchy customizations\n\n"
         << "Usage:\n"
-        << "  omakit [open] [--search <query>] [manifest.json]\n"
+        << "  omakit [open] [--search <query>] [manifest.json | bundle.omakit-bundle.tar.zst]\n"
         << "  omakit scan [--json] [--output <file>] [--portability portable|machine-specific|personal|all]\n"
         << "              [--category <cat>] [--status <status>] [--sort <mode>] [--reverse] [--group <mode>]\n"
-        << "  omakit diff <manifest.json> [--json] [--check] [--portability ...] [--category <cat>]\n"
+        << "  omakit diff <manifest.json|bundle.tar.zst> [--json] [--check] [--portability ...] [--category <cat>]\n"
         << "              [--status <status>] [--sort <mode>] [--reverse] [--group <mode>]\n"
         << "  omakit show <id> [--manifest <file>] [--json]\n"
         << "  omakit plan <install|uninstall|disable|restore_stock> <id...> [--manifest <file>] [--json]\n"
+        << "  omakit export <out.json> [--include-personal] [--include-machine] [--embed-payloads] [--json]\n"
+        << "  omakit bundle export <out.omakit-bundle.tar.zst> [--include-personal] [--include-machine] [--json]\n"
+        << "  omakit bundle inspect <file.omakit-bundle.tar.zst> [--json]\n"
+        << "  omakit pull <manifest.json> [--item <id> | --all] [--write | --output <file>] [--json]\n"
         << "  omakit history [--limit <N>] [--json]\n"
         << "  omakit backups [--json] [--prune --keep <N> [--days <D>]]\n"
         << "  omakit restore <backup-id> [--diff] [--yes] [--json]\n"
@@ -268,7 +281,8 @@ int cmdDiff(const QStringList &args, const SystemPaths &paths) {
         return 1;
     }
 
-    const auto loaded = ManifestStore::loadFromFile(manifestPath);
+    ScopedTempDirCleanup bundleCleanup;
+    const auto loaded = BundleManager::loadManifestOrBundle(manifestPath, &bundleCleanup.dir);
     if (!loaded.ok) {
         err << "omakit diff: " << loaded.error << "\n";
         return 1;
@@ -438,9 +452,10 @@ int cmdShow(const QStringList &args, const SystemPaths &paths) {
 
     const ScanSnapshot live = SystemScanner::scanNow(paths);
     ManifestDocument doc;
+    ScopedTempDirCleanup bundleCleanup;
     bool isLocalAudit = manifestPath.isEmpty();
     if (!isLocalAudit) {
-        const auto loaded = ManifestStore::loadFromFile(manifestPath);
+        const auto loaded = BundleManager::loadManifestOrBundle(manifestPath, &bundleCleanup.dir);
         if (!loaded.ok) {
             err << "omakit show: " << loaded.error << "\n";
             return 1;
@@ -865,8 +880,9 @@ int cmdPlan(const QStringList &args, const SystemPaths &paths) {
 
     const ScanSnapshot live = SystemScanner::scanNow(paths);
     ManifestDocument contextDoc;
+    ScopedTempDirCleanup bundleCleanup;
     if (!manifestPath.isEmpty()) {
-        const auto loaded = ManifestStore::loadFromFile(manifestPath);
+        const auto loaded = BundleManager::loadManifestOrBundle(manifestPath, &bundleCleanup.dir);
         if (!loaded.ok) {
             err << "omakit plan: " << loaded.error << "\n";
             return 1;
@@ -941,6 +957,307 @@ int cmdPlan(const QStringList &args, const SystemPaths &paths) {
     for (const auto &s : combined.steps)
         out << "  " << (s.manual ? "[manual] " : (s.requiresElevation ? "[pkexec] " : "[run] "))
             << s.commandPreview << "\n";
+    return 0;
+}
+
+int cmdExport(const QStringList &args, const SystemPaths &paths) {
+    QTextStream out(stdout);
+    QTextStream err(stderr);
+
+    QString outPath;
+    BundleManager::ExportOptions opts;
+    opts.includePersonal = false;
+    opts.includeMachineSpecific = false;
+    opts.embedPayloads = false;
+    bool jsonMode = false;
+
+    for (int i = 0; i < args.size(); ++i) {
+        const QString &a = args.at(i);
+        if (a == QLatin1String("--include-personal")) {
+            opts.includePersonal = true;
+        } else if (a == QLatin1String("--include-machine")) {
+            opts.includeMachineSpecific = true;
+        } else if (a == QLatin1String("--embed-payloads")) {
+            opts.embedPayloads = true;
+        } else if (a == QLatin1String("--no-embed-payloads")) {
+            opts.embedPayloads = false;
+        } else if (a == QLatin1String("--json")) {
+            jsonMode = true;
+        } else if (!a.startsWith(QLatin1Char('-')) && outPath.isEmpty()) {
+            outPath = a;
+        } else {
+            err << "omakit export: unexpected argument: " << a << "\n";
+            return 1;
+        }
+    }
+
+    if (outPath.isEmpty()) {
+        err << "omakit export: usage: omakit export <out.json> [--include-personal] [--include-machine] [--embed-payloads] [--json]\n";
+        return 1;
+    }
+
+    const ScanSnapshot snap = SystemScanner::scanNow(paths);
+    ManifestDocument doc = LiveReconciler::reconcile(snap.manifest, snap, paths, true);
+    const StateStore stateStore(paths);
+    StateStore::applyOverrides(doc, stateStore.loadOverrides());
+
+    int redactedCount = 0;
+    int payloadItemCount = 0;
+    const ManifestDocument prepared =
+        BundleManager::prepareExportDocument(doc, paths, opts, &redactedCount, &payloadItemCount);
+    const auto saved = ManifestStore::saveToFile(prepared, outPath);
+    if (!saved.ok) {
+        err << "omakit export: " << saved.error << "\n";
+        return 1;
+    }
+
+    if (jsonMode) {
+        const QJsonObject payload{
+            {"output_path", outPath},
+            {"item_count", prepared.items.size()},
+            {"stack_count", prepared.stacks.size()},
+            {"payload_item_count", payloadItemCount},
+            {"redacted_secret_count", redactedCount},
+            {"embed_payloads", opts.embedPayloads},
+            {"include_personal", opts.includePersonal},
+            {"include_machine", opts.includeMachineSpecific},
+        };
+        out << QString::fromUtf8(QJsonDocument(payload).toJson(QJsonDocument::Indented));
+        return 0;
+    }
+
+    out << "Exported " << prepared.items.size() << " item(s) to " << outPath;
+    if (opts.embedPayloads)
+        out << " (" << payloadItemCount << " with embedded payloads, " << redactedCount << " secret(s) redacted)";
+    out << "\n";
+    return 0;
+}
+
+int cmdBundle(const QStringList &args, const SystemPaths &paths) {
+    QTextStream out(stdout);
+    QTextStream err(stderr);
+
+    if (args.isEmpty()) {
+        err << "omakit bundle: usage: omakit bundle <export|inspect> ...\n";
+        return 1;
+    }
+
+    const QString sub = args.first();
+    const QStringList rest = args.mid(1);
+
+    if (sub == QLatin1String("export")) {
+        QString outPath;
+        BundleManager::ExportOptions opts;
+        opts.includePersonal = false;
+        opts.includeMachineSpecific = false;
+        opts.embedPayloads = false;
+        bool jsonMode = false;
+
+        for (int i = 0; i < rest.size(); ++i) {
+            const QString &a = rest.at(i);
+            if (a == QLatin1String("--include-personal")) {
+                opts.includePersonal = true;
+            } else if (a == QLatin1String("--include-machine")) {
+                opts.includeMachineSpecific = true;
+            } else if (a == QLatin1String("--json")) {
+                jsonMode = true;
+            } else if (!a.startsWith(QLatin1Char('-')) && outPath.isEmpty()) {
+                outPath = a;
+            } else {
+                err << "omakit bundle export: unexpected argument: " << a << "\n";
+                return 1;
+            }
+        }
+        if (outPath.isEmpty()) {
+            err << "omakit bundle export: missing <out.omakit-bundle.tar.zst> path\n";
+            return 1;
+        }
+
+        const ScanSnapshot snap = SystemScanner::scanNow(paths);
+        ManifestDocument doc = LiveReconciler::reconcile(snap.manifest, snap, paths, true);
+        const StateStore stateStore(paths);
+        StateStore::applyOverrides(doc, stateStore.loadOverrides());
+
+        const auto res = BundleManager::exportBundle(doc, outPath, paths, opts);
+        if (!res.ok) {
+            err << "omakit bundle export: " << res.error << "\n";
+            return 1;
+        }
+        if (jsonMode) {
+            const QJsonObject payload{
+                {"bundle_path", outPath},
+                {"item_count", res.itemCount},
+                {"payload_file_count", res.payloadFileCount},
+                {"redacted_secret_count", res.redactedSecretCount},
+                {"bundle_bytes", static_cast<qint64>(res.archiveSizeBytes)},
+            };
+            out << QString::fromUtf8(QJsonDocument(payload).toJson(QJsonDocument::Indented));
+            return 0;
+        }
+        out << "Created bundle: " << outPath << " (" << res.itemCount << " item(s), " << res.payloadFileCount
+            << " payload file(s), " << res.archiveSizeBytes << " bytes)\n";
+        return 0;
+    }
+
+    if (sub == QLatin1String("inspect")) {
+        QString bundlePath;
+        bool jsonMode = false;
+        for (int i = 0; i < rest.size(); ++i) {
+            const QString &a = rest.at(i);
+            if (a == QLatin1String("--json")) {
+                jsonMode = true;
+            } else if (!a.startsWith(QLatin1Char('-')) && bundlePath.isEmpty()) {
+                bundlePath = a;
+            } else {
+                err << "omakit bundle inspect: unexpected argument: " << a << "\n";
+                return 1;
+            }
+        }
+        if (bundlePath.isEmpty()) {
+            err << "omakit bundle inspect: missing <file.omakit-bundle.tar.zst> path\n";
+            return 1;
+        }
+
+        const auto res = BundleManager::inspectBundle(bundlePath);
+        if (!res.ok) {
+            err << "omakit bundle inspect: " << res.error << "\n";
+            return 1;
+        }
+        if (jsonMode) {
+            const QJsonObject payload{
+                {"bundle_path", bundlePath},
+                {"source_host", res.sourceHost},
+                {"omarchy_version", res.omarchyVersion},
+                {"generated_at", res.generatedAt},
+                {"item_count", res.itemCount},
+                {"stack_count", res.stackCount},
+                {"payload_file_count", res.payloadFileCount},
+                {"redacted_secret_count", res.redactedSecretCount},
+                {"bundle_bytes", static_cast<qint64>(res.archiveSizeBytes)},
+                {"payload_entries", QJsonArray::fromStringList(res.payloadEntries)},
+            };
+            out << QString::fromUtf8(QJsonDocument(payload).toJson(QJsonDocument::Indented));
+            return 0;
+        }
+        out << "Bundle: " << bundlePath << " (" << res.archiveSizeBytes << " bytes)\n";
+        out << "  Host: " << res.sourceHost << " (Omarchy " << res.omarchyVersion << ")\n";
+        out << "  Items: " << res.itemCount << " · Stacks: " << res.stackCount << " · Payload files: "
+            << res.payloadFileCount << "\n";
+        for (const QString &p : res.payloadEntries)
+            out << "  + " << p << "\n";
+        return 0;
+    }
+
+    err << "omakit bundle: unknown subcommand '" << sub << "' (expected export|inspect)\n";
+    return 1;
+}
+
+int cmdPull(const QStringList &args, const SystemPaths &paths) {
+    QTextStream out(stdout);
+    QTextStream err(stderr);
+
+    QString manifestPath;
+    QString outputPath;
+    QStringList itemIds;
+    bool pullAll = false;
+    bool writeInPlace = false;
+    bool jsonMode = false;
+
+    for (int i = 0; i < args.size(); ++i) {
+        const QString &a = args.at(i);
+        if (a == QLatin1String("--item") && i + 1 < args.size()) {
+            itemIds.append(args.at(++i));
+        } else if (a == QLatin1String("--all")) {
+            pullAll = true;
+        } else if (a == QLatin1String("--write")) {
+            writeInPlace = true;
+        } else if (a == QLatin1String("--output") && i + 1 < args.size()) {
+            outputPath = args.at(++i);
+        } else if (a == QLatin1String("--json")) {
+            jsonMode = true;
+        } else if (!a.startsWith(QLatin1Char('-')) && manifestPath.isEmpty()) {
+            manifestPath = a;
+        } else {
+            err << "omakit pull: unexpected argument: " << a << "\n";
+            return 1;
+        }
+    }
+
+    if (manifestPath.isEmpty() || (!pullAll && itemIds.isEmpty())) {
+        err << "omakit pull: usage: omakit pull <manifest.json> [--item <id> | --all] [--write | --output <file>] [--json]\n";
+        return 1;
+    }
+
+    ScopedTempDirCleanup bundleCleanup;
+    const auto loaded = BundleManager::loadManifestOrBundle(manifestPath, &bundleCleanup.dir);
+    if (!loaded.ok) {
+        err << "omakit pull: " << loaded.error << "\n";
+        return 1;
+    }
+
+    ManifestDocument doc = loaded.document;
+    const ScanSnapshot live = SystemScanner::scanNow(paths);
+    QStringList updatedIds;
+    if (pullAll) {
+        const auto res = BundleManager::absorbAllDriftedFromLive(doc, live, paths);
+        if (!res.error.isEmpty()) {
+            err << "omakit pull: " << res.error << "\n";
+            return 1;
+        }
+        updatedIds = res.absorbedIds;
+    } else {
+        for (const QString &id : itemIds) {
+            QString absorbErr;
+            if (!BundleManager::absorbItemFromLive(doc, id, live, paths, &absorbErr)) {
+                err << "omakit pull: " << absorbErr << "\n";
+                return 1;
+            }
+            updatedIds.append(id);
+        }
+    }
+
+    const QString saveTarget = !outputPath.isEmpty() ? outputPath : (writeInPlace ? manifestPath : QString());
+    bool wroteFile = false;
+    if (!saveTarget.isEmpty()) {
+        if (BundleManager::isBundlePath(saveTarget)) {
+            BundleManager::ExportOptions allOpts;
+            allOpts.includePersonal = true;
+            allOpts.includeMachineSpecific = true;
+            const auto bres = BundleManager::exportBundle(doc, saveTarget, paths, allOpts);
+            if (!bres.ok) {
+                err << "omakit pull: " << bres.error << "\n";
+                return 1;
+            }
+        } else {
+            const auto sres = ManifestStore::saveToFile(doc, saveTarget);
+            if (!sres.ok) {
+                err << "omakit pull: " << sres.error << "\n";
+                return 1;
+            }
+        }
+        wroteFile = true;
+    }
+
+    if (jsonMode) {
+        const QJsonObject payload{
+            {"manifest_path", manifestPath},
+            {"updated_count", updatedIds.size()},
+            {"updated_ids", QJsonArray::fromStringList(updatedIds)},
+            {"wrote_file", wroteFile},
+            {"output_path", saveTarget},
+        };
+        out << QString::fromUtf8(QJsonDocument(payload).toJson(QJsonDocument::Indented));
+        return 0;
+    }
+
+    out << "Pulled " << updatedIds.size() << " item(s) from this machine into manifest";
+    if (wroteFile)
+        out << " -> saved to " << saveTarget;
+    else
+        out << " (dry-run; pass --write or --output <file> to save)";
+    out << "\n";
+    for (const QString &id : updatedIds)
+        out << "  * " << id << "\n";
     return 0;
 }
 
@@ -1048,13 +1365,16 @@ bool cliNeedsDisplay(int argc, char *argv[]) {
         return true;
     if (arg1 == QLatin1String("-h") || arg1 == QLatin1String("--help") || arg1 == QLatin1String("-v")
         || arg1 == QLatin1String("--version") || arg1 == QLatin1String("scan") || arg1 == QLatin1String("diff")
-        || arg1 == QLatin1String("show") || arg1 == QLatin1String("plan") || arg1 == QLatin1String("history")
+        || arg1 == QLatin1String("show") || arg1 == QLatin1String("plan") || arg1 == QLatin1String("export")
+        || arg1 == QLatin1String("bundle") || arg1 == QLatin1String("pull") || arg1 == QLatin1String("history")
         || arg1 == QLatin1String("backups") || arg1 == QLatin1String("restore") || arg1 == QLatin1String("skill")
         || arg1 == QLatin1String("--pkexec-pacman")) {
         return false;
     }
-    // Positional manifest path opens the GUI directly (`omakit manifest.json`).
-    return !arg1.startsWith(QLatin1Char('-')) && arg1.endsWith(QLatin1String(".json"), Qt::CaseInsensitive);
+    // Positional manifest or portable bundle path opens the GUI directly.
+    return !arg1.startsWith(QLatin1Char('-'))
+           && (arg1.endsWith(QLatin1String(".json"), Qt::CaseInsensitive)
+               || arg1.endsWith(QLatin1String(".tar.zst"), Qt::CaseInsensitive));
 }
 
 CliResult runCli(int argc, char *argv[], const SystemPaths &paths) {
@@ -1111,7 +1431,9 @@ CliResult runCli(int argc, char *argv[], const SystemPaths &paths) {
         return parseGuiArgs(rest);
     }
     if (cmd == QLatin1String("--search")
-        || (!cmd.startsWith(QLatin1Char('-')) && cmd.endsWith(QLatin1String(".json"), Qt::CaseInsensitive))) {
+        || (!cmd.startsWith(QLatin1Char('-'))
+            && (cmd.endsWith(QLatin1String(".json"), Qt::CaseInsensitive)
+                || cmd.endsWith(QLatin1String(".tar.zst"), Qt::CaseInsensitive)))) {
         return parseGuiArgs(args);
     }
     if (cmd == QLatin1String("scan")) {
@@ -1128,6 +1450,18 @@ CliResult runCli(int argc, char *argv[], const SystemPaths &paths) {
     }
     if (cmd == QLatin1String("plan")) {
         result.exitCode = cmdPlan(rest, paths);
+        return result;
+    }
+    if (cmd == QLatin1String("export")) {
+        result.exitCode = cmdExport(rest, paths);
+        return result;
+    }
+    if (cmd == QLatin1String("bundle")) {
+        result.exitCode = cmdBundle(rest, paths);
+        return result;
+    }
+    if (cmd == QLatin1String("pull")) {
+        result.exitCode = cmdPull(rest, paths);
         return result;
     }
     if (cmd == QLatin1String("history")) {

@@ -185,8 +185,73 @@ bool snapshotHasProbeData(const ScanSnapshot &live) {
     return !live.installedPackages.isEmpty() || !live.explicitPackages.isEmpty() || !live.stockBasePackages.isEmpty()
         || !live.missingStockPackages.isEmpty() || !live.defaults.isEmpty() || !live.activePluginIds.isEmpty()
         || !live.installedPlugins.isEmpty() || !live.installedThemes.isEmpty() || !live.enabledUserUnits.isEmpty()
-        || !live.enabledSystemUnits.isEmpty() || !live.miseTools.isEmpty() || !live.omarchyChannel.isEmpty()
-        || !live.liveItemsById.isEmpty();
+        || !live.enabledSystemUnits.isEmpty() || !live.miseTools.isEmpty() || !live.installedFlatpaks.isEmpty()
+        || !live.omarchyChannel.isEmpty() || !live.liveItemsById.isEmpty();
+}
+
+bool isSafeHomeTarget(const QString &rawPath, const SystemPaths &paths) {
+    if (rawPath.isEmpty() || rawPath.contains(QLatin1String("..")))
+        return false;
+    const QString homeClean = QDir::cleanPath(paths.homeDir);
+    if (homeClean.isEmpty())
+        return false;
+    const QString clean = QDir::cleanPath(paths.expandHome(rawPath));
+    if (clean == homeClean || !clean.startsWith(homeClean + QLatin1Char('/')))
+        return false;
+    if (clean.startsWith(QLatin1String("/etc/")) || clean == QLatin1String("/etc")
+        || clean.startsWith(QLatin1String("/usr/")) || clean.startsWith(QLatin1String("/opt/"))
+        || clean.startsWith(QLatin1String("/boot/"))) {
+        return false;
+    }
+    return true;
+}
+
+bool hasApplyableUserPayload(const CustomizationItem &item, const QString &bundleRootDir, const SystemPaths &paths) {
+    if (item.source.type == QLatin1String("etc-file") || item.source.type == QLatin1String("etc-fstab")
+        || item.source.type == QLatin1String("external-installer")
+        || item.subcategory == QLatin1String("system-dropin")
+        || item.subcategory == QLatin1String("/usr/local/bin")) {
+        return false;
+    }
+
+    for (const PayloadFile &pf : item.payloadFiles) {
+        if (!isSafeHomeTarget(pf.targetPath, paths))
+            continue;
+        if (!pf.content.isEmpty())
+            return true;
+        if (!pf.bundleRelPath.isEmpty() && !bundleRootDir.isEmpty()) {
+            const QString src = QDir::cleanPath(bundleRootDir + QLatin1Char('/') + pf.bundleRelPath);
+            if (src.startsWith(QDir::cleanPath(bundleRootDir) + QLatin1Char('/')) && QFileInfo(src).isFile())
+                return true;
+        }
+    }
+
+    if (item.paths.isEmpty() || !isSafeHomeTarget(item.paths.constFirst(), paths))
+        return false;
+
+    const bool eligibleCat = (item.category == QLatin1String("configs") || item.category == QLatin1String("hooks")
+                              || item.category == QLatin1String("webapps")
+                              || item.category == QLatin1String("binaries")
+                              || (item.category == QLatin1String("services")
+                                  && item.subcategory != QLatin1String("system")
+                                  && item.subcategory != QLatin1String("system-dropin")));
+    if (!eligibleCat)
+        return false;
+
+    if (!item.configDiff.content.isEmpty())
+        return true;
+
+    if (!item.configDiff.unifiedDiff.isEmpty()) {
+        const QString rawTarget = item.paths.constFirst();
+        QString stockPath = item.configDiff.stockPath;
+        if (stockPath.isEmpty() && rawTarget.startsWith(QLatin1String("~/.config/")))
+            stockPath = paths.omarchyShareDir + QStringLiteral("/config/") + rawTarget.mid(10);
+        else if (stockPath.isEmpty() && rawTarget == QLatin1String("~/.bashrc"))
+            stockPath = paths.omarchyShareDir + QStringLiteral("/default/bashrc");
+        if (!stockPath.isEmpty() && QFileInfo(stockPath).isFile())
+            return true;
+    }
+    return false;
 }
 
 bool isManualMemberPresent(const CustomizationItem &it, const SystemPaths &paths) {
@@ -471,6 +536,25 @@ void synthesizeItemMetadata(CustomizationItem &it, const QHash<QString, QJsonObj
             addUnique(it.warnings, QStringLiteral("Requires administrator privileges"));
             addUnique(it.warnings, QStringLiteral("Stock Omarchy base package — reverting restores Omarchy default"));
         }
+        return;
+    }
+
+    if (it.id.startsWith(QLatin1String("flatpak:")) || it.subcategory == QLatin1String("flatpak")
+        || it.source.type == QLatin1String("flatpak")) {
+        const QString detailId = it.details.value(QStringLiteral("flatpak_id")).toString();
+        const QString appId = it.id.startsWith(QLatin1String("flatpak:"))
+                                  ? it.id.mid(8)
+                                  : (!detailId.isEmpty() ? detailId : it.name);
+        if (needsUninstall) {
+            it.uninstall = {true,
+                            QStringLiteral("command"),
+                            {QStringLiteral("flatpak uninstall -y ") + appId},
+                            false,
+                            QStringLiteral("Removes Flatpak application via flatpak uninstall."),
+                            {}};
+        }
+        if (needsCheck)
+            it.checkInstalled = {QStringLiteral("flatpak_app"), appId, QStringLiteral("installed")};
         return;
     }
 
@@ -883,6 +967,73 @@ void synthesizeItemMetadata(CustomizationItem &it, const QHash<QString, QJsonObj
         return;
     }
 
+    if (it.id.startsWith(QLatin1String("service-dropin:")) || it.subcategory == QLatin1String("user-dropin")
+        || it.subcategory == QLatin1String("system-dropin")) {
+        const bool isSys = it.id.startsWith(QLatin1String("service-dropin:system/"))
+                        || it.subcategory == QLatin1String("system-dropin");
+        const QString dpath = !it.paths.isEmpty()
+                                  ? it.paths.first()
+                                  : (isSys ? (QStringLiteral("/etc/systemd/system/") + it.id.mid(22))
+                                           : (QStringLiteral("~/.config/systemd/user/") + it.id.mid(20)));
+        if (isSys) {
+            it.reinstall.requiresElevation = true;
+            if (needsUninstall) {
+                it.uninstall = {false,
+                                QStringLiteral("manual"),
+                                {QStringLiteral("# Manually inspect and remove %1 as root if no longer needed").arg(dpath)},
+                                true,
+                                QStringLiteral("System /etc file — manual action only to prevent system breakage."),
+                                {}};
+            }
+            if (needsWarnings) {
+                addUnique(it.warnings, QStringLiteral("Requires administrator privileges"));
+                addUnique(it.warnings, QStringLiteral("System /etc file — manual action only"));
+            }
+        } else {
+            if (needsUninstall) {
+                it.uninstall = {true,
+                                QStringLiteral("remove"),
+                                {QStringLiteral("rm -f ") + shellPathTilde(dpath),
+                                 QStringLiteral("systemctl --user daemon-reload")},
+                                false,
+                                QStringLiteral("Removes systemd user drop-in override after backing it up and reloads user systemd."),
+                                {}};
+            }
+        }
+        if (needsCheck && !dpath.isEmpty()) {
+            it.checkInstalled = {QStringLiteral("path_exists"), dpath,
+                                 !it.configDiff.sha256.isEmpty() ? (QStringLiteral("sha256:") + it.configDiff.sha256)
+                                                                 : QStringLiteral("file")};
+        }
+        if (needsBackups && !dpath.isEmpty())
+            it.backupPaths = {dpath};
+        return;
+    }
+
+    if (it.category == QLatin1String("fonts") || it.id.startsWith(QLatin1String("font:"))) {
+        const QString fpath = !it.paths.isEmpty() ? it.paths.first()
+                                                  : (QStringLiteral("~/.local/share/fonts/") + it.id.mid(5));
+        const bool isFile = fpath.endsWith(QLatin1String(".ttf"), Qt::CaseInsensitive)
+                         || fpath.endsWith(QLatin1String(".otf"), Qt::CaseInsensitive)
+                         || fpath.endsWith(QLatin1String(".ttc"), Qt::CaseInsensitive)
+                         || fpath.endsWith(QLatin1String(".woff"), Qt::CaseInsensitive)
+                         || fpath.endsWith(QLatin1String(".woff2"), Qt::CaseInsensitive);
+        if (needsUninstall) {
+            it.uninstall = {true,
+                            QStringLiteral("remove"),
+                            {(isFile ? QStringLiteral("rm -f ") : QStringLiteral("rm -rf ")) + shellPathTilde(fpath),
+                             QStringLiteral("fc-cache -f")},
+                            false,
+                            QStringLiteral("Removes user font(s) after backing up and refreshes font cache."),
+                            {}};
+        }
+        if (needsCheck && !fpath.isEmpty())
+            it.checkInstalled = {QStringLiteral("path_exists"), fpath, isFile ? QStringLiteral("file") : QStringLiteral("directory")};
+        if (needsBackups && !fpath.isEmpty())
+            it.backupPaths = {fpath};
+        return;
+    }
+
     if (it.category == QLatin1String("services") || it.id.startsWith(QLatin1String("service:"))) {
         const bool isSys = (it.subcategory == QLatin1String("system"))
                         || it.id.startsWith(QLatin1String("service:system/"));
@@ -1180,6 +1331,11 @@ LiveStatus LiveReconciler::probeItem(const CustomizationItem &item, const ScanSn
             checkType = QStringLiteral("pacman_pkg");
             target = item.id.mid(12);
             expected = QStringLiteral("absent");
+        } else if (item.id.startsWith(QLatin1String("flatpak:")) || item.subcategory == QLatin1String("flatpak")
+                   || item.source.type == QLatin1String("flatpak")) {
+            checkType = QStringLiteral("flatpak_app");
+            target = item.id.startsWith(QLatin1String("flatpak:")) ? item.id.mid(8) : item.name;
+            expected = QStringLiteral("installed");
         } else if (item.id.startsWith(QLatin1String("pkg:")) || item.category == QLatin1String("packages")) {
             checkType = QStringLiteral("pacman_pkg");
             target = item.id.startsWith(QLatin1String("pkg:")) ? item.id.mid(4) : item.name;
@@ -1239,6 +1395,17 @@ LiveStatus LiveReconciler::probeItem(const CustomizationItem &item, const ScanSn
                           ver.isEmpty() ? QStringLiteral("Installed") : QStringLiteral("Installed (%1)").arg(ver));
         }
         return finish(LiveStatus::NotInstalled, QStringLiteral("Package '%1' is not installed").arg(target));
+    }
+
+    // 1b. flatpak_app
+    if (checkType == QLatin1String("flatpak_app")) {
+        if (live.installedFlatpaks.contains(target)) {
+            const QString origin = live.installedFlatpaks.value(target);
+            return finish(LiveStatus::Installed,
+                          origin.isEmpty() ? QStringLiteral("Installed (Flatpak)")
+                                           : QStringLiteral("Installed via Flatpak (%1)").arg(origin));
+        }
+        return finish(LiveStatus::NotInstalled, QStringLiteral("Flatpak app '%1' is not installed").arg(target));
     }
 
     // 2. omarchy_default
@@ -1569,6 +1736,14 @@ ManifestDocument LiveReconciler::reconcile(const ManifestDocument &target, const
         if (item.manifestIndex < 0)
             item.manifestIndex = i;
 
+        // If a safe user-space payload/content/diff is available, mark reinstall supported so
+        // UI/CLI and probeItem treat it as an actionable apply rather than ManualOnly.
+        if (!item.reinstall.supported && hasApplyableUserPayload(item, result.bundleRootDir, paths)) {
+            item.reinstall.supported = true;
+            if (item.reinstall.method.isEmpty())
+                item.reinstall.method = QStringLiteral("copy-config");
+        }
+
         QString detail;
         item.liveStatus = probeItem(item, live, paths, isLocalAudit, &detail);
         item.liveDetail = detail;
@@ -1686,7 +1861,30 @@ ManifestDocument LiveReconciler::reconcile(const ManifestDocument &target, const
                 if (!item.configDiff.content.isEmpty()) {
                     manifestText = item.configDiff.content;
                     haveManifestText = true;
-                } else if (!item.configDiff.unifiedDiff.isEmpty()) {
+                } else {
+                    for (const PayloadFile &pf : item.payloadFiles) {
+                        if (pf.isBinary)
+                            continue;
+                        if (pf.targetPath == rawTarget || paths.expandHome(pf.targetPath) == resolvedLive) {
+                            if (!pf.content.isEmpty()) {
+                                manifestText = pf.content;
+                                haveManifestText = true;
+                                break;
+                            }
+                            if (!pf.bundleRelPath.isEmpty() && !result.bundleRootDir.isEmpty()) {
+                                const QString src =
+                                    QDir::cleanPath(result.bundleRootDir + QLatin1Char('/') + pf.bundleRelPath);
+                                if (src.startsWith(QDir::cleanPath(result.bundleRootDir) + QLatin1Char('/'))
+                                    && QFileInfo(src).isFile()) {
+                                    manifestText = readTextSmall(src);
+                                    haveManifestText = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!haveManifestText && !item.configDiff.unifiedDiff.isEmpty()) {
                     QString stockPath = item.configDiff.stockPath;
                     if (stockPath.isEmpty() && rawTarget.startsWith(QLatin1String("~/.config/")))
                         stockPath = paths.omarchyShareDir + QStringLiteral("/config/") + rawTarget.mid(10);
@@ -1747,6 +1945,8 @@ QString LiveReconciler::buildPlainSummary(const CustomizationItem &item, bool is
 
     if (!isLocalAudit && item.liveStatus == LiveStatus::NotInstalled) {
         if (item.category == QLatin1String("packages")) {
+            if (item.subcategory == QLatin1String("flatpak") || item.source.type == QLatin1String("flatpak"))
+                return QStringLiteral("Not installed — available via Flatpak");
             if (item.subcategory == QLatin1String("aur") || item.source.type == QLatin1String("pacman-aur"))
                 return QStringLiteral("Not installed — available on AUR");
             if (!item.source.repo.isEmpty())
@@ -1754,9 +1954,16 @@ QString LiveReconciler::buildPlainSummary(const CustomizationItem &item, bool is
             return QStringLiteral("Not installed on this machine");
         }
         if (item.category == QLatin1String("configs"))
-            return QStringLiteral("Missing locally — review diff or apply config");
-        if (item.category == QLatin1String("services"))
+            return item.reinstall.supported ? QStringLiteral("Missing locally — ready to apply safely")
+                                            : QStringLiteral("Missing locally — review diff or apply config");
+        if (item.category == QLatin1String("fonts"))
+            return item.reinstall.supported ? QStringLiteral("Font missing locally — ready to install from bundle")
+                                            : QStringLiteral("Custom user font not installed locally");
+        if (item.category == QLatin1String("services")) {
+            if (item.subcategory == QLatin1String("user-dropin"))
+                return QStringLiteral("User systemd drop-in missing locally");
             return QStringLiteral("Service not enabled on this machine");
+        }
         return QStringLiteral("Not present on this machine yet");
     }
 
@@ -1779,6 +1986,8 @@ QString LiveReconciler::buildPlainSummary(const CustomizationItem &item, bool is
 
     if (item.category == QLatin1String("packages")) {
         const QString ver = item.source.version.isEmpty() ? QString() : QStringLiteral(" (%1)").arg(item.source.version);
+        if (item.subcategory == QLatin1String("flatpak") || item.source.type == QLatin1String("flatpak"))
+            return QStringLiteral("Installed via Flatpak%1").arg(ver);
         if (item.subcategory == QLatin1String("aur") || item.source.type == QLatin1String("pacman-aur"))
             return QStringLiteral("Installed via AUR%1").arg(ver);
         if (!item.source.repo.isEmpty())
@@ -1808,6 +2017,10 @@ QString LiveReconciler::buildPlainSummary(const CustomizationItem &item, bool is
     }
 
     if (item.category == QLatin1String("services")) {
+        if (item.subcategory == QLatin1String("user-dropin"))
+            return QStringLiteral("Custom systemd user drop-in override");
+        if (item.subcategory == QLatin1String("system-dropin"))
+            return QStringLiteral("Protected /etc systemd drop-in (manual only)");
         const QString scope = (item.subcategory == QLatin1String("system")) ? QStringLiteral("system")
                                                                             : QStringLiteral("user");
         const QString kind = item.name.endsWith(QLatin1String(".timer")) ? QStringLiteral("timer")
@@ -1818,6 +2031,8 @@ QString LiveReconciler::buildPlainSummary(const CustomizationItem &item, bool is
         return QStringLiteral("Enabled %1 %2").arg(scope, kind);
     }
 
+    if (item.category == QLatin1String("fonts"))
+        return QStringLiteral("Custom user font in ~/.local/share/fonts");
     if (item.category == QLatin1String("hooks"))
         return QStringLiteral("Custom Omarchy lifecycle hook");
     if (item.category == QLatin1String("webapps"))
@@ -1861,6 +2076,11 @@ SafetySummary LiveReconciler::buildSafetySummary(const CustomizationItem &item, 
 
     if (action == ActionKind::Install || action == ActionKind::RestoreStock) {
         if (item.category == QLatin1String("packages")) {
+            if (item.subcategory == QLatin1String("flatpak") || item.source.type == QLatin1String("flatpak")) {
+                s.impactText = QStringLiteral("Installs Flatpak application '%1'.").arg(item.name);
+                s.reversibilityText = QStringLiteral("Runs unprivileged via flatpak; can be removed cleanly later.");
+                return s;
+            }
             s.impactText = (action == ActionKind::RestoreStock)
                                ? QStringLiteral("Reinstalls stock Omarchy package '%1' from repositories.").arg(item.name)
                                : QStringLiteral("Installs '%1' (%2) onto this machine.").arg(item.name, item.subcategory);
@@ -1869,10 +2089,18 @@ SafetySummary LiveReconciler::buildSafetySummary(const CustomizationItem &item, 
             s.impactText = QStringLiteral("Switches %1 to '%2'.").arg(item.subcategory, item.source.current);
             s.reversibilityText = QStringLiteral("Reversible in 1 click back to stock (%1).").arg(item.source.stock);
         } else if (item.category == QLatin1String("services")) {
-            s.impactText = QStringLiteral("Enables and starts systemd unit '%1'.").arg(item.name);
-            s.reversibilityText = s.requiresRoot
-                                      ? QStringLiteral("Requires root (pkexec); can be disabled anytime without deleting unit files.")
-                                      : QStringLiteral("Can be disabled anytime without deleting unit files.");
+            if (item.subcategory == QLatin1String("user-dropin")) {
+                s.impactText = QStringLiteral("Writes user systemd drop-in '%1' and reloads user systemd.").arg(item.name);
+                s.reversibilityText = QStringLiteral("Automatic backup saved to %1 before writing.").arg(backupRoot);
+            } else {
+                s.impactText = QStringLiteral("Enables and starts systemd unit '%1'.").arg(item.name);
+                s.reversibilityText = s.requiresRoot
+                                          ? QStringLiteral("Requires root (pkexec); can be disabled anytime without deleting unit files.")
+                                          : QStringLiteral("Can be disabled anytime without deleting unit files.");
+            }
+        } else if (item.category == QLatin1String("fonts")) {
+            s.impactText = QStringLiteral("Installs user font '%1' into ~/.local/share/fonts and refreshes font cache.").arg(item.name);
+            s.reversibilityText = QStringLiteral("Automatic backup saved to %1 before changes.").arg(backupRoot);
         } else {
             s.impactText = QStringLiteral("Installs or applies '%1' (%2 step(s)).").arg(item.name).arg(plan.steps.size());
             s.reversibilityText = s.willCreateBackup

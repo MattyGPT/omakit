@@ -1001,6 +1001,118 @@ private slots:
             QCOMPARE(backend2.selectedDetail().value("portability").toString(), QString("personal"));
         }
     }
+
+    void phase3BackendBundleParityAbsorbAndStackComponents() {
+        QTemporaryDir dir;
+        omakit::SystemPaths paths = omakit::SystemPaths::systemDefaults();
+        paths.homeDir = dir.path() + "/home";
+        paths.etcDir = dir.path() + "/etc";
+        paths.stateDir = dir.path() + "/state";
+        paths.backupDir = paths.stateDir + "/backups";
+        paths.configDir = dir.path() + "/config";
+        QDir().mkpath(paths.homeDir + "/.config/hypr");
+        QVERIFY(write(paths.homeDir + "/.config/hypr/custom.conf", "bind = SUPER, P, exec, foot\n"));
+
+        omakit::ScanSnapshot snap;
+        snap.manifest.machine.hostname = "SourceBox";
+        snap.manifest.machine.omarchyVersion = "4.6.1-1";
+        snap.installedPackages.insert("omarchy", "4.6.1-1");
+        snap.installedPackages.insert("ghostty", "1.0-1");
+
+        omakit::CustomizationItem pkg;
+        pkg.id = "pkg:ghostty";
+        pkg.category = "packages";
+        pkg.subcategory = "arch-repo";
+        pkg.name = "ghostty";
+        pkg.portability = omakit::Portability::Portable;
+        pkg.liveStatus = omakit::LiveStatus::Installed;
+        pkg.reinstall.supported = true;
+        pkg.uninstall.supported = true;
+        pkg.checkInstalled = {"pacman_pkg", "ghostty", "installed"};
+
+        omakit::CustomizationItem cfg;
+        cfg.id = "config:hypr/custom.conf";
+        cfg.category = "configs";
+        cfg.subcategory = "hypr";
+        cfg.name = "hypr: custom.conf";
+        cfg.portability = omakit::Portability::Portable;
+        cfg.liveStatus = omakit::LiveStatus::Installed;
+        cfg.paths = {"~/.config/hypr/custom.conf"};
+        cfg.checkInstalled = {"path_exists", "~/.config/hypr/custom.conf", "file"};
+        cfg.configDiff.content = "bind = SUPER, P, exec, foot\n";
+
+        omakit::CompositeStack stack;
+        stack.id = "stack:dev-setup";
+        stack.name = "Dev Setup";
+        stack.summary = "Terminal + Hypr config";
+        stack.portability = omakit::Portability::Portable;
+        stack.memberIds = {"pkg:ghostty", "config:hypr/custom.conf"};
+
+        snap.manifest.items = {pkg, cfg};
+        snap.manifest.stacks = {stack};
+        snap.liveItemsById.insert(pkg.id, pkg);
+        snap.liveItemsById.insert(cfg.id, cfg);
+
+        FakeFilePicker picker;
+        Backend backend(paths, &picker, false);
+        backend.loadSnapshotForTesting(snap);
+
+        // Stack detail includes stackComponents
+        backend.selectStack("stack:dev-setup");
+        const QVariantList comps = backend.selectedDetail().value("stackComponents").toList();
+        QCOMPARE(comps.size(), 2);
+        QVERIFY(!comps.first().toMap().value("plainSummary").toString().isEmpty());
+
+        // Export readiness + portable bundle export + JSON export
+        const QVariantMap ready = backend.exportReadinessSummary(false, false, true);
+        QCOMPARE(ready.value("totalExported").toInt(), 2);
+        QCOMPARE(ready.value("portableCount").toInt(), 2);
+
+        const QString jsonOut = dir.filePath("exported.json");
+        QVERIFY(backend.exportManifestWithOptions(jsonOut, false, false, true));
+        QVERIFY(QFileInfo(jsonOut).isFile());
+
+        const QString bundleOut = dir.filePath("exported.omakit-bundle.tar.zst");
+        QVERIFY(backend.exportBundle(bundleOut, false, false));
+        QVERIFY(QFileInfo(bundleOut).isFile());
+
+        // Simulate second machine missing ghostty + edited custom.conf
+        omakit::ScanSnapshot targetSnap;
+        targetSnap.manifest.machine.hostname = "TargetBox";
+        targetSnap.installedPackages.insert("omarchy", "4.6.1-1");
+        QVERIFY(write(paths.homeDir + "/.config/hypr/custom.conf", "bind = SUPER, P, exec, alacritty\n"));
+        omakit::CustomizationItem targetCfg = cfg;
+        targetCfg.configDiff.content = "bind = SUPER, P, exec, alacritty\n";
+        targetCfg.configDiff.sha256 = "different";
+        targetSnap.liveItemsById.insert(targetCfg.id, targetCfg);
+        backend.loadSnapshotForTesting(targetSnap);
+
+        // Open bundle in Recreate mode
+        QVERIFY(backend.openManifestFile(bundleOut));
+        QVERIFY(backend.importedMode());
+        QVERIFY(backend.isBundleMode());
+        QVERIFY(!backend.manifestDirty());
+
+        const QVariantMap parity = backend.paritySummary();
+        QCOMPARE(parity.value("totalPortable").toInt(), 2);
+        QCOMPARE(parity.value("missingPortable").toInt(), 1);
+        QVERIFY(parity.value("percentComplete").toInt() < 100);
+
+        // Absorb live item -> marks manifestDirty; saveOpenManifest clears manifestDirty
+        QVERIFY(backend.absorbItemToManifest("config:hypr/custom.conf"));
+        QVERIFY(backend.manifestDirty());
+        const QString savedJson = dir.filePath("pulled.json");
+        QVERIFY(backend.saveOpenManifest(savedJson));
+        QVERIFY(!backend.manifestDirty());
+        QVERIFY(QFileInfo(savedJson).isFile());
+
+        // Manual checklist generation & export
+        const QString md = backend.manualChecklistMarkdown();
+        QVERIFY(md.contains("SourceBox"));
+        const QString mdPath = dir.filePath("checklist.md");
+        QVERIFY(backend.exportManualChecklist(mdPath));
+        QVERIFY(QFileInfo(mdPath).isFile());
+    }
 };
 
 QTEST_MAIN(OmakitTests)

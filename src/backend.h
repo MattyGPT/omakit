@@ -7,6 +7,7 @@
 
 #include "actionplanner.h"
 #include "backupmanager.h"
+#include "bundlemanager.h"
 #include "executionqueue.h"
 #include "filepicker.h"
 #include "itemmodel.h"
@@ -23,6 +24,9 @@ class Backend : public QObject {
 
     // --- Source Context & Scan Lifecycle ---
     Q_PROPERTY(bool importedMode READ importedMode NOTIFY stateChanged)
+    Q_PROPERTY(bool isBundleMode READ isBundleMode NOTIFY stateChanged)
+    Q_PROPERTY(bool manifestDirty READ manifestDirty NOTIFY stateChanged)
+    Q_PROPERTY(QVariantMap paritySummary READ paritySummary NOTIFY stateChanged)
     Q_PROPERTY(QString sourceHost READ sourceHost NOTIFY stateChanged)
     Q_PROPERTY(QString sourceTimestamp READ sourceTimestamp NOTIFY stateChanged)
     Q_PROPERTY(QString sourceManifestPath READ sourceManifestPath NOTIFY stateChanged)
@@ -118,6 +122,9 @@ public:
 
     // Source & Scan Getters
     bool importedMode() const { return m_importedMode; }
+    bool isBundleMode() const { return m_isBundleMode; }
+    bool manifestDirty() const { return m_manifestDirty; }
+    QVariantMap paritySummary() const { return m_paritySummary; }
     QString sourceHost() const;
     QString sourceTimestamp() const;
     QString sourceManifestPath() const { return m_importedManifestPath; }
@@ -254,6 +261,22 @@ public:
     Q_INVOKABLE void returnToLocalAudit();
     Q_INVOKABLE void refreshLiveScan();
     Q_INVOKABLE void exportManifestDialog();
+    Q_INVOKABLE void exportManifestWithOptionsDialog(bool includePersonal = false,
+                                                     bool includeMachineSpecific = false,
+                                                     bool embedPayloads = true);
+    Q_INVOKABLE void exportBundleDialog(bool includePersonal = false, bool includeMachineSpecific = false);
+    Q_INVOKABLE QVariantMap exportReadinessSummary(bool includePersonal = false,
+                                                   bool includeMachineSpecific = false,
+                                                   bool embedPayloads = true) const;
+    Q_INVOKABLE bool exportManifestWithOptions(const QString &path, bool includePersonal = false,
+                                               bool includeMachineSpecific = false, bool embedPayloads = true);
+    Q_INVOKABLE bool exportBundle(const QString &path, bool includePersonal = false,
+                                  bool includeMachineSpecific = false);
+    Q_INVOKABLE bool absorbItemToManifest(const QString &itemId);
+    Q_INVOKABLE int absorbAllDriftedToManifest();
+    Q_INVOKABLE bool saveOpenManifest(const QString &targetPath = QString());
+    Q_INVOKABLE QString manualChecklistMarkdown() const;
+    Q_INVOKABLE bool exportManualChecklist(const QString &path);
     Q_INVOKABLE void exportManualChecklistDialog();
 
     Q_INVOKABLE void resetFilters();
@@ -294,8 +317,9 @@ signals:
     void bannerChanged();
 
 private:
-    enum class PendingExport { None, ManifestJson, ManualChecklist };
+    enum class PendingExport { None, ManifestJson, ManifestJsonWithOptions, BundleArchive, ManualChecklist };
 
+    void cleanupExtractedBundle();
     void rebuildActiveView();
     void rebuildCountsAndCategories();
     void rebuildSelectedDetail();
@@ -334,8 +358,13 @@ private:
     omakit::ManifestDocument m_activeDoc;
 
     bool m_importedMode = false;
+    bool m_isBundleMode = false;
+    bool m_manifestDirty = false;
     bool m_hasData = false;
     QString m_importedManifestPath;
+    QString m_extractedBundleDir;
+    omakit::BundleManager::ExportOptions m_pendingExportOpts;
+    QVariantMap m_paritySummary;
     QString m_errorBanner;
     QString m_noticeBanner;
 

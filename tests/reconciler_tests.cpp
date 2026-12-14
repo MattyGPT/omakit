@@ -11,6 +11,7 @@
 #include <QTemporaryDir>
 #include <QtTest>
 
+#include "bundlemanager.h"
 #include "livereconciler.h"
 #include "manifeststore.h"
 #include "statestore.h"
@@ -97,6 +98,8 @@ private slots:
     void dualTimestampsSemanticHashAndDriftDirection();
     void threeWayLiveVsManifestDiffAndPlainSummary();
     void stateStoreHistoryScanIndexAndOverrides();
+    void phase3ScannerFlatpakDropinsFontsRulesAndBatchedPacmanQo();
+    void phase3BundleRoundTripTraversalGuardAndBiDirectionalPull();
 };
 
 void ReconcilerTests::parseV10ManifestSynthesizesV11Metadata() {
@@ -1459,6 +1462,276 @@ void ReconcilerTests::stateStoreHistoryScanIndexAndOverrides() {
 
     QVERIFY(store.clearHistory());
     QVERIFY(store.loadHistory().isEmpty());
+}
+
+void ReconcilerTests::phase3ScannerFlatpakDropinsFontsRulesAndBatchedPacmanQo() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+
+    const QString home = dir.filePath("home");
+    const QString sysRoot = dir.filePath("sys");
+    const QString etcDir = sysRoot + "/etc";
+    const QString shareDir = dir.filePath("share/omarchy");
+    const QString binDir = dir.filePath("bin");
+    const QString configDir = dir.filePath("omakit-config");
+
+    QVERIFY(writeFile(etcDir + "/pacman.conf", "[omarchy]\nServer = https://pkgs.omarchy.org/stable/$arch\n"));
+    QVERIFY(writeFile(shareDir + "/version", "4.6.1\n"));
+    QVERIFY(writeFile(shareDir + "/install/omarchy-base.packages", "omarchy\n"));
+
+    // Batched pacman -Qo mock: /opt/owned is owned, /opt/custom is unowned
+    const QString optOwned = sysRoot + "/opt/owned";
+    const QString optCustom = sysRoot + "/opt/custom";
+    QDir().mkpath(optOwned);
+    QDir().mkpath(optCustom);
+    const QString qoLog = dir.filePath("pacman-qo.log");
+    const QString fakePacman = binDir + "/pacman";
+    QVERIFY(writeFile(fakePacman,
+                      "#!/bin/bash\n"
+                      "case \"$1\" in\n"
+                      "  -Q) echo 'omarchy 4.6.1-1' ;;\n"
+                      "  -Qe) echo 'omarchy 4.6.1-1' ;;\n"
+                      "  -Qm) ;;\n"
+                      "  -Qi) ;;\n"
+                      "  -Sl) ;;\n"
+                      "  -T) exit 0 ;;\n"
+                      "  -Qo)\n"
+                      "    echo \"$*\" >> '" + qoLog.toUtf8() + "'\n"
+                      "    shift\n"
+                      "    rc=0\n"
+                      "    for p in \"$@\"; do\n"
+                      "      if [[ \"$p\" == */owned ]]; then\n"
+                      "        echo \"$p is owned by owned-pkg 1.0-1\"\n"
+                      "      else\n"
+                      "        echo \"error: No package owns $p\" >&2\n"
+                      "        rc=1\n"
+                      "      fi\n"
+                      "    done\n"
+                      "    exit $rc ;;\n"
+                      "esac\n"
+                      "exit 0\n",
+                      true));
+
+    // Mock flatpak binary
+    const QString fakeFlatpak = binDir + "/flatpak";
+    QVERIFY(writeFile(fakeFlatpak,
+                      "#!/bin/bash\n"
+                      "printf 'com.example.Notes\\tExample Notes\\t1.4.0\\tflathub\\n'\n",
+                      true));
+
+    // User & system systemd drop-ins
+    QVERIFY(writeFile(home + "/.config/systemd/user/waybar.service.d/override.conf", "[Service]\nRestart=always\n"));
+    QVERIFY(writeFile(etcDir + "/systemd/system/docker.service.d/limits.conf", "[Service]\nLimitNOFILE=65535\n"));
+
+    // User font collection
+    QVERIFY(writeFile(home + "/.local/share/fonts/MonoCustom/MonoCustom.ttf", "FAKEFONTBYTES"));
+
+    // Extensible rules.json adding a custom config area + bundled plugin
+    QVERIFY(writeFile(configDir + "/rules.json",
+                      R"JSON({"extra_config_areas": ["mycustomapp"], "bundled_plugins": ["vendor.bundled"]})JSON"));
+    QVERIFY(writeFile(home + "/.config/mycustomapp/settings.toml", "theme = \"dark\"\n"));
+    QVERIFY(writeFile(home + "/.config/omarchy/plugins/vendor.bundled/manifest.json",
+                      R"JSON({"id":"vendor.bundled","name":"Vendor Bundled"})JSON"));
+
+    omakit::SystemPaths paths = omakit::SystemPaths::systemDefaults();
+    paths.homeDir = home;
+    paths.etcDir = etcDir;
+    paths.omarchyShareDir = shareDir;
+    paths.omarchyBinDir = binDir;
+    paths.configDir = configDir;
+    paths.pacmanBin = fakePacman;
+    paths.flatpakBin = fakeFlatpak;
+    paths.systemctlBin = binDir + "/missing-systemctl";
+    paths.miseBin = binDir + "/missing-mise";
+
+    const auto snap = omakit::SystemScanner::scanNow(paths);
+    QVERIFY(snap.installedFlatpaks.contains("com.example.Notes"));
+    QVERIFY(findItem(snap.manifest, "flatpak:com.example.Notes") != nullptr);
+    QVERIFY(findItem(snap.manifest, "service-dropin:user/waybar.service.d/override.conf") != nullptr);
+    const auto *sysDrop = findItem(snap.manifest, "service-dropin:system/docker.service.d/limits.conf");
+    QVERIFY(sysDrop != nullptr);
+    QVERIFY(!sysDrop->reinstall.supported);
+    QVERIFY(!sysDrop->uninstall.supported);
+    QVERIFY(findItem(snap.manifest, "font:monocustom") != nullptr);
+    QVERIFY(findItem(snap.manifest, "config:mycustomapp/settings.toml") != nullptr);
+    const auto *bundledPl = findItem(snap.manifest, "plugin:vendor.bundled");
+    QVERIFY(bundledPl != nullptr);
+    QCOMPARE(bundledPl->source.type, QStringLiteral("bundled-by-package"));
+
+    // Batched pacman -Qo skipped /opt/owned and kept /opt/custom in a single /opt invocation
+    QVERIFY(findItem(snap.manifest, "external:owned") == nullptr);
+    QVERIFY(findItem(snap.manifest, "external:custom") != nullptr);
+    QFile qoFile(qoLog);
+    QVERIFY(qoFile.open(QIODevice::ReadOnly));
+    const QString qoText = QString::fromUtf8(qoFile.readAll());
+    QVERIFY(qoText.contains(optOwned) && qoText.contains(optCustom));
+
+    // Reconcile flatpak_app probe: installed when present, not_installed when absent
+    const auto recPresent = omakit::LiveReconciler::reconcile(snap.manifest, snap, paths, false);
+    QCOMPARE(findItem(recPresent, "flatpak:com.example.Notes")->liveStatus, omakit::LiveStatus::Installed);
+
+    omakit::ScanSnapshot emptySnap = snap;
+    emptySnap.installedFlatpaks.clear();
+    const auto recMissing = omakit::LiveReconciler::reconcile(snap.manifest, emptySnap, paths, false);
+    QCOMPARE(findItem(recMissing, "flatpak:com.example.Notes")->liveStatus, omakit::LiveStatus::NotInstalled);
+    QCOMPARE(findItem(recMissing, "service-dropin:system/docker.service.d/limits.conf")->liveStatus,
+             omakit::LiveStatus::ManualOnly);
+}
+
+void ReconcilerTests::phase3BundleRoundTripTraversalGuardAndBiDirectionalPull() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+
+    omakit::SystemPaths paths = omakit::SystemPaths::systemDefaults();
+    paths.homeDir = dir.filePath("home");
+    paths.etcDir = dir.filePath("etc");
+    paths.omarchyShareDir = dir.filePath("share/omarchy");
+    paths.stateDir = dir.filePath("state");
+    paths.backupDir = paths.stateDir + "/backups";
+
+    QVERIFY(writeFile(paths.homeDir + "/.config/hypr/custom.conf",
+                      "bind = SUPER, K, exec, foot\nAPI_KEY=topsecret999\n"));
+    QVERIFY(writeFile(paths.homeDir + "/.local/share/fonts/MyFont/MyFont.ttf",
+                      QByteArray("\x00\x01\x00\x00FONTBIN", 11)));
+    QVERIFY(writeFile(paths.homeDir + "/.config/omarchy/plugins/user.demo/manifest.json",
+                      R"JSON({"id":"user.demo","name":"Demo"})JSON"));
+
+    omakit::ManifestDocument doc;
+    doc.schemaVersion = "1.2";
+    doc.generatedAt = "2026-12-01T10:00:00Z";
+    doc.machine.hostname = "SourceBox";
+    doc.machine.omarchyVersion = "4.6.1-1";
+
+    omakit::CustomizationItem cfg;
+    cfg.id = "config:hypr/custom.conf";
+    cfg.category = "configs";
+    cfg.subcategory = "hypr";
+    cfg.name = "hypr: custom.conf";
+    cfg.portability = omakit::Portability::Portable;
+    cfg.paths = {"~/.config/hypr/custom.conf"};
+    cfg.checkInstalled = {"path_exists", "~/.config/hypr/custom.conf", "file"};
+    cfg.manifestAddedAt = omakit::parseIsoTimestamp("2026-11-01T00:00:00Z");
+    cfg.manifestUpdatedAt = omakit::parseIsoTimestamp("2026-12-01T10:00:00Z");
+    cfg.userNote = "Keep this note";
+
+    omakit::CustomizationItem font;
+    font.id = "font:myfont";
+    font.category = "fonts";
+    font.subcategory = "user-font";
+    font.name = "MyFont";
+    font.portability = omakit::Portability::Portable;
+    font.paths = {"~/.local/share/fonts/MyFont"};
+    font.checkInstalled = {"path_exists", "~/.local/share/fonts/MyFont", "directory"};
+
+    omakit::CustomizationItem plugin;
+    plugin.id = "plugin:user.demo";
+    plugin.category = "plugins";
+    plugin.subcategory = "local-plugin";
+    plugin.source.type = "local-plugin";
+    plugin.name = "Demo";
+    plugin.portability = omakit::Portability::Portable;
+    plugin.paths = {"~/.config/omarchy/plugins/user.demo"};
+    plugin.checkInstalled = {"plugin_active", "user.demo", "installed"};
+
+    omakit::CustomizationItem ignoredItem;
+    ignoredItem.id = "pkg:ignored-pkg";
+    ignoredItem.category = "packages";
+    ignoredItem.name = "ignored-pkg";
+    ignoredItem.portability = omakit::Portability::Portable;
+    ignoredItem.ignored = true;
+
+    omakit::CustomizationItem personalItem;
+    personalItem.id = "pkg:personal-pkg";
+    personalItem.category = "packages";
+    personalItem.name = "personal-pkg";
+    personalItem.portability = omakit::Portability::Personal;
+
+    doc.items = {cfg, font, plugin, ignoredItem, personalItem};
+
+    // 1. Export readiness + embedded JSON redacts secrets and filters ignored/personal
+    omakit::BundleManager::ExportOptions opts;
+    opts.includePersonal = false;
+    opts.includeMachineSpecific = false;
+    opts.embedPayloads = true;
+    const auto readiness = omakit::BundleManager::computeExportReadiness(doc, paths, opts);
+    QCOMPARE(readiness.totalExported, 3);
+    QVERIFY(readiness.redactedSecretCount >= 1);
+
+    int redacted = 0;
+    int payloadItems = 0;
+    const auto prepared = omakit::BundleManager::prepareExportDocument(doc, paths, opts, &redacted, &payloadItems);
+    QCOMPARE(prepared.items.size(), 3);
+    QVERIFY(redacted >= 1);
+    QVERIFY(payloadItems >= 1);
+    const auto *pCfg = findItem(prepared, cfg.id);
+    QVERIFY(pCfg && !pCfg->payloadFiles.isEmpty());
+    QVERIFY(!pCfg->payloadFiles.first().content.contains("topsecret999"));
+    QVERIFY(pCfg->payloadFiles.first().content.contains("[REDACTED]"));
+
+    // 2. Portable .omakit-bundle.tar.zst export -> inspect -> load round-trip
+    const QString bundlePath = dir.filePath("test.omakit-bundle.tar.zst");
+    const auto expRes = omakit::BundleManager::exportBundle(doc, bundlePath, paths, opts);
+    QVERIFY2(expRes.ok, qPrintable(expRes.error));
+    QCOMPARE(expRes.itemCount, 3);
+    QVERIFY(expRes.payloadFileCount >= 3);
+    QVERIFY(expRes.redactedSecretCount >= 1);
+    QVERIFY(expRes.archiveSizeBytes > 0);
+
+    const auto inspRes = omakit::BundleManager::inspectBundle(bundlePath);
+    QVERIFY2(inspRes.ok, qPrintable(inspRes.error));
+    QCOMPARE(inspRes.sourceHost, QStringLiteral("SourceBox"));
+    QCOMPARE(inspRes.itemCount, 3);
+    QVERIFY(inspRes.payloadFileCount >= 3);
+
+    QString extractedDir;
+    const auto loadRes = omakit::BundleManager::loadManifestOrBundle(bundlePath, &extractedDir);
+    QVERIFY2(loadRes.ok, qPrintable(loadRes.error));
+    QVERIFY(!extractedDir.isEmpty());
+    QVERIFY(!loadRes.document.bundleRootDir.isEmpty());
+    QCOMPARE(loadRes.document.items.size(), 3);
+    const auto *lFont = findItem(loadRes.document, "font:myfont");
+    QVERIFY(lFont && lFont->payloadFiles.size() == 1);
+    QVERIFY(lFont->payloadFiles.first().isBinary);
+    QVERIFY(QFileInfo(loadRes.document.bundleRootDir + "/" + lFont->payloadFiles.first().bundleRelPath).isFile());
+    QDir(extractedDir).removeRecursively();
+
+    // 3. Path traversal archive MUST be rejected before extraction!
+    const QString badTar = dir.filePath("evil.omakit-bundle.tar.zst");
+    const QString badStage = dir.filePath("bad-stage");
+    QVERIFY(writeFile(badStage + "/safe.txt", "x"));
+    QProcess tarProc;
+    tarProc.start("/usr/bin/tar", {"--zstd", "-cf", badTar, "-C", badStage,
+                                   "--transform=s,^safe.txt,../escape.txt,", "safe.txt"});
+    QVERIFY(tarProc.waitForFinished(5000));
+    QCOMPARE(tarProc.exitCode(), 0);
+    const auto badInsp = omakit::BundleManager::inspectBundle(badTar);
+    QVERIFY(!badInsp.ok);
+    QVERIFY(badInsp.error.contains("unsafe", Qt::CaseInsensitive)
+            || badInsp.error.contains("traversal", Qt::CaseInsensitive)
+            || badInsp.error.contains("path", Qt::CaseInsensitive));
+    QString badExtract;
+    const auto badLoad = omakit::BundleManager::loadManifestOrBundle(badTar, &badExtract);
+    QVERIFY(!badLoad.ok);
+    QVERIFY(badExtract.isEmpty());
+
+    // 4. Bi-directional pull/absorb preserves manifestAddedAt & userNote, bumps manifestUpdatedAt
+    QVERIFY(writeFile(paths.homeDir + "/.config/hypr/custom.conf", "bind = SUPER, M, exec, foot\n"));
+    omakit::ScanSnapshot liveSnap;
+    omakit::CustomizationItem liveCfg = cfg;
+    liveCfg.configDiff.content = "bind = SUPER, M, exec, foot\n";
+    liveCfg.configDiff.sha256 = "newsha256";
+    liveCfg.machineModifiedAt = omakit::parseIsoTimestamp("2026-12-14T12:00:00Z");
+    liveSnap.liveItemsById.insert(liveCfg.id, liveCfg);
+
+    QString absorbErr;
+    QVERIFY2(omakit::BundleManager::absorbItemFromLive(doc, cfg.id, liveSnap, paths, &absorbErr),
+             qPrintable(absorbErr));
+    const auto *absorbed = findItem(doc, cfg.id);
+    QVERIFY(absorbed);
+    QCOMPARE(absorbed->manifestAddedAt, omakit::parseIsoTimestamp("2026-11-01T00:00:00Z"));
+    QCOMPARE(absorbed->userNote, QStringLiteral("Keep this note"));
+    QVERIFY(absorbed->manifestUpdatedAt > omakit::parseIsoTimestamp("2026-12-01T10:00:00Z"));
+    QVERIFY(absorbed->configDiff.content.contains("SUPER, M"));
 }
 
 QTEST_MAIN(ReconcilerTests)
