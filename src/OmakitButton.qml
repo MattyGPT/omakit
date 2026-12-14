@@ -12,7 +12,8 @@ Button {
     property bool compact: false
 
     readonly property color fg: theme.foreground
-    readonly property color dangerColor: theme.colors.red !== undefined ? theme.colors.red : "#f7768e"
+    readonly property color rawDangerColor: theme.colors.red !== undefined ? theme.colors.red : "#f7768e"
+    readonly property color dangerColor: theme.light ? Qt.darker(rawDangerColor, 1.12) : rawDangerColor
     readonly property color fillColor: {
         if (control.danger && control.highlighted)
             return control.down ? Qt.darker(dangerColor, 1.12) : (control.hovered ? Qt.lighter(dangerColor, 1.06) : dangerColor)
@@ -60,6 +61,8 @@ Button {
     rightPadding: compact ? 9 : 12
     focusPolicy: Qt.NoFocus
     opacity: enabled ? 1.0 : 0.45
+    Accessible.role: Accessible.Button
+    Accessible.name: text
 
     font.family: theme.fontFamily
     font.pixelSize: compact ? Math.max(10, theme.textSize - 1) : theme.textSize

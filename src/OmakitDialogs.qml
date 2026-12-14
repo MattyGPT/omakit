@@ -18,6 +18,12 @@ Item {
     property string pendingTitle: ""
     property var pendingPlan: ({})
 
+    // History & Backups dialog state (0 = Backups, 1 = Activity History)
+    property int historyTab: 0
+    property string expandedBackupId: ""
+    property var expandedBackupDiff: ({})
+    property string confirmRestoreId: ""
+
     signal quitConfirmed()
 
     function toggleHelp() {
@@ -28,8 +34,33 @@ Item {
     }
 
     function openBackups() {
+        openHistoryBackups(0, "")
+    }
+
+    function openHistoryBackups(initialTab, previewBackupId) {
         backend.refreshBackups()
+        backend.refreshActionHistory()
+        historyTab = (initialTab === 1) ? 1 : 0
+        confirmRestoreId = ""
+        if (previewBackupId && String(previewBackupId).length > 0) {
+            historyTab = 0
+            expandedBackupId = String(previewBackupId)
+            expandedBackupDiff = backend.previewBackupDiff(expandedBackupId)
+        } else {
+            expandedBackupId = ""
+            expandedBackupDiff = ({})
+        }
         backupsDialog.open()
+    }
+
+    function toggleBackupDiff(backupId) {
+        if (expandedBackupId === backupId) {
+            expandedBackupId = ""
+            expandedBackupDiff = ({})
+        } else {
+            expandedBackupId = backupId
+            expandedBackupDiff = backend.previewBackupDiff(backupId)
+        }
     }
 
     function openQuitConfirm() {
@@ -65,14 +96,30 @@ Item {
         return false
     }
 
-    // --- 1. Keyboard Shortcuts Overlay (? / F1) ---
+    function backupStatusLabel(st) {
+        if (st === "modified") return qsTr("Modified")
+        if (st === "missing") return qsTr("Missing")
+        if (st === "identical") return qsTr("Identical")
+        if (st === "binary") return qsTr("Binary")
+        return st
+    }
+
+    function backupStatusColor(st) {
+        if (st === "modified") return ui.yellowColor
+        if (st === "missing") return ui.redColor
+        if (st === "identical") return ui.greenColor
+        return ui.secondaryText
+    }
+
+    // --- 1. Categorized Keyboard Shortcuts Overlay (? / F1) ---
     Popup {
         id: help
         objectName: "help"
         anchors.centerIn: Overlay.overlay
+        width: Overlay.overlay ? Math.min(680, Overlay.overlay.width - 48) : 640
         modal: true
         focus: true
-        padding: 24
+        padding: 20
         font.family: ui.uiFont
         Overlay.modal: Rectangle { color: Qt.rgba(0, 0, 0, theme.light ? 0.35 : 0.58) }
         background: Rectangle {
@@ -83,8 +130,9 @@ Item {
         }
 
         ColumnLayout {
+            anchors.left: parent.left
+            anchors.right: parent.right
             spacing: 14
-            implicitWidth: 620
             LayoutMirroring.enabled: root.rightToLeft
             LayoutMirroring.childrenInherit: true
 
@@ -114,66 +162,107 @@ Item {
             GridLayout {
                 Layout.fillWidth: true
                 columns: 2
-                columnSpacing: 28
-                rowSpacing: 8
+                columnSpacing: 24
+                rowSpacing: 14
 
                 Repeater {
                     model: [
-                        { keys: "j / k  ↑ / ↓", action: qsTr("Move selection down or up") },
-                        { keys: "g / G", action: qsTr("Jump to top or bottom of list") },
-                        { keys: "Space", action: qsTr("Toggle queue or advance walkthrough") },
-                        { keys: "Enter", action: qsTr("Run or confirm focused action") },
-                        { keys: "/  Ctrl+F", action: qsTr("Search items, paths, and descriptions") },
-                        { keys: "1 / 2 / 3", action: qsTr("Toggle Portable, Personal, Machine") },
-                        { keys: "0", action: qsTr("Reset all filters") },
-                        { keys: "T", action: qsTr("Switch between Stacks and Items") },
-                        { keys: "C", action: qsTr("Open category filter") },
-                        { keys: "O / Shift+O", action: qsTr("Open sort menu or reverse order") },
-                        { keys: "W", action: qsTr("Toggle Guided Walkthrough mode") },
-                        { keys: "S / I / B / R", action: qsTr("Skip, inspect, step back, or review queue") },
-                        { keys: "U", action: qsTr("Switch Install / Uninstall command preview") },
-                        { keys: "E", action: qsTr("Expand or collapse Execution Queue") },
-                        { keys: "Ctrl+Enter", action: qsTr("Execute queued actions") },
-                        { keys: "Ctrl+O", action: qsTr("Open external manifest") },
-                        { keys: "Ctrl+E", action: qsTr("Export manifest") },
-                        { keys: "Ctrl+R", action: qsTr("Re-scan live system") },
-                        { keys: "Ctrl+L", action: qsTr("Return to This Box audit") },
-                        { keys: "? / F1", action: qsTr("Show or hide the shortcuts") },
-                        { keys: "Q / Ctrl+Q", action: qsTr("Quit") }
+                        {
+                            section: qsTr("Navigation"),
+                            items: [
+                                { keys: "j / k  ↑ / ↓", action: qsTr("Move selection down or up") },
+                                { keys: "PgUp / PgDn", action: qsTr("Page up or down in list") },
+                                { keys: "g / G  Home / End", action: qsTr("Jump to top or bottom of list") },
+                                { keys: "T", action: qsTr("Switch between Stacks and Items") }
+                            ]
+                        },
+                        {
+                            section: qsTr("Filtering & Sorting"),
+                            items: [
+                                { keys: "/  Ctrl+F", action: qsTr("Search items, paths, and descriptions") },
+                                { keys: "1 / 2 / 3", action: qsTr("Toggle Portable, Personal, Machine") },
+                                { keys: "0", action: qsTr("Reset all filters") },
+                                { keys: "C", action: qsTr("Open category filter") },
+                                { keys: "O / Shift+O", action: qsTr("Open sort menu or reverse order") }
+                            ]
+                        },
+                        {
+                            section: qsTr("Actions & Queue"),
+                            items: [
+                                { keys: "Space", action: qsTr("Toggle queue or advance walkthrough") },
+                                { keys: "Enter", action: qsTr("Run or confirm focused action") },
+                                { keys: "U", action: qsTr("Switch Install / Uninstall command preview") },
+                                { keys: "Y", action: qsTr("Copy active commands") },
+                                { keys: "Ctrl+A", action: qsTr("Queue all visible items") },
+                                { keys: "E / Ctrl+Enter", action: qsTr("Toggle or run Execution Queue") }
+                            ]
+                        },
+                        {
+                            section: qsTr("Walkthrough & Files"),
+                            items: [
+                                { keys: "W", action: qsTr("Toggle Guided Walkthrough mode") },
+                                { keys: "S / I / B / R", action: qsTr("Skip, inspect, step back, or review queue") },
+                                { keys: "Backspace", action: qsTr("Step back in walkthrough") },
+                                { keys: "H", action: qsTr("Open Backups & Activity History") },
+                                { keys: "Ctrl+O / Ctrl+E", action: qsTr("Open or export manifest") },
+                                { keys: "Ctrl+R / Ctrl+L", action: qsTr("Re-scan or return to This Box") },
+                                { keys: "? / F1  Q", action: qsTr("Shortcuts overlay or quit") }
+                            ]
+                        }
                     ]
 
-                    delegate: RowLayout {
+                    delegate: ColumnLayout {
                         required property var modelData
                         Layout.fillWidth: true
-                        spacing: 12
+                        Layout.alignment: Qt.AlignTop
+                        spacing: 6
 
-                        Rectangle {
-                            Layout.preferredWidth: 104
-                            implicitHeight: 22
-                            radius: ui.pillRadius
-                            color: ui.controlFill
-                            border.width: 1
-                            border.color: ui.controlBorder
-
-                            Label {
-                                anchors.centerIn: parent
-                                width: parent.width - 8
-                                horizontalAlignment: Text.AlignHCenter
-                                elide: Text.ElideRight
-                                text: modelData.keys
-                                color: theme.accent
-                                font.family: ui.monoFont
-                                font.pixelSize: ui.fontMicro
-                                font.bold: true
-                            }
-                        }
                         Label {
                             Layout.fillWidth: true
-                            text: modelData.action
-                            font.family: ui.uiFont
-                            font.pixelSize: ui.fontCaption
-                            color: theme.foreground
-                            wrapMode: Text.Wrap
+                            text: modelData.section
+                            font.pixelSize: ui.fontMicro
+                            font.weight: Font.DemiBold
+                            font.capitalization: Font.AllUppercase
+                            font.letterSpacing: 0.8
+                            color: ui.tertiaryText
+                        }
+
+                        Repeater {
+                            model: modelData.items
+                            delegate: RowLayout {
+                                required property var modelData
+                                Layout.fillWidth: true
+                                spacing: 10
+
+                                Rectangle {
+                                    Layout.preferredWidth: 112
+                                    implicitHeight: 22
+                                    radius: ui.pillRadius
+                                    color: ui.controlFill
+                                    border.width: 1
+                                    border.color: ui.controlBorder
+
+                                    Label {
+                                        anchors.centerIn: parent
+                                        width: parent.width - 8
+                                        horizontalAlignment: Text.AlignHCenter
+                                        elide: Text.ElideRight
+                                        text: modelData.keys
+                                        color: theme.accent
+                                        font.family: ui.monoFont
+                                        font.pixelSize: ui.fontMicro
+                                        font.bold: true
+                                    }
+                                }
+                                Label {
+                                    Layout.fillWidth: true
+                                    text: modelData.action
+                                    font.family: ui.uiFont
+                                    font.pixelSize: ui.fontCaption
+                                    color: theme.foreground
+                                    wrapMode: Text.Wrap
+                                }
+                            }
                         }
                     }
                 }
@@ -205,6 +294,9 @@ Item {
             implicitHeight: quitCol.implicitHeight
             LayoutMirroring.enabled: root.rightToLeft
             LayoutMirroring.childrenInherit: true
+            focus: true
+            Keys.onReturnPressed: quitDialog.accept()
+            Keys.onEnterPressed: quitDialog.accept()
 
             ColumnLayout {
                 id: quitCol
@@ -250,7 +342,7 @@ Item {
         id: confirmActionDialog
         objectName: "confirmActionDialog"
         anchors.centerIn: Overlay.overlay
-        width: 560
+        width: 580
         modal: true
         focus: true
         font.family: ui.uiFont
@@ -271,12 +363,18 @@ Item {
         readonly property bool hasElevation: Boolean(root.pendingPlan && Number(root.pendingPlan.elevatedStepCount || 0) > 0)
         readonly property bool hasBackups: Boolean(root.pendingPlan && root.pendingPlan.backupPaths && root.pendingPlan.backupPaths.length > 0)
         readonly property bool hasCommands: Boolean(root.pendingPlan && root.pendingPlan.commands && root.pendingPlan.commands.length > 0)
+        readonly property var safety: (root.pendingPlan && root.pendingPlan.safetySummary) ? root.pendingPlan.safetySummary : ({})
+        readonly property bool hasSafety: Boolean(safety.impactText && String(safety.impactText).length > 0)
+                                          || Boolean(safety.reversibilityText && String(safety.reversibilityText).length > 0)
 
         contentItem: Item {
-            implicitWidth: 512
+            implicitWidth: 532
             implicitHeight: confirmCol.implicitHeight
             LayoutMirroring.enabled: root.rightToLeft
             LayoutMirroring.childrenInherit: true
+            focus: true
+            Keys.onReturnPressed: if (!confirmActionDialog.blocked) confirmActionDialog.accept()
+            Keys.onEnterPressed: if (!confirmActionDialog.blocked) confirmActionDialog.accept()
 
             ColumnLayout {
                 id: confirmCol
@@ -291,6 +389,42 @@ Item {
                     font.weight: Font.DemiBold
                     color: theme.foreground
                     wrapMode: Text.Wrap
+                }
+
+                // Plain-language Impact & Reversibility summary
+                Rectangle {
+                    Layout.fillWidth: true
+                    visible: confirmActionDialog.hasSafety
+                    implicitHeight: dlgSafetyCol.implicitHeight + 16
+                    radius: ui.pillRadius
+                    color: ui.cardColor
+                    border.width: 1
+                    border.color: ui.borderColor
+
+                    ColumnLayout {
+                        id: dlgSafetyCol
+                        anchors.fill: parent
+                        anchors.margins: 8
+                        spacing: 4
+
+                        Label {
+                            Layout.fillWidth: true
+                            visible: Boolean(confirmActionDialog.safety.impactText && String(confirmActionDialog.safety.impactText).length > 0)
+                            wrapMode: Text.Wrap
+                            font.pixelSize: ui.fontCaption
+                            color: theme.foreground
+                            text: qsTr("Impact: %1").arg(String(confirmActionDialog.safety.impactText || ""))
+                        }
+
+                        Label {
+                            Layout.fillWidth: true
+                            visible: Boolean(confirmActionDialog.safety.reversibilityText && String(confirmActionDialog.safety.reversibilityText).length > 0)
+                            wrapMode: Text.Wrap
+                            font.pixelSize: ui.fontCaption
+                            color: Boolean(confirmActionDialog.safety.willCreateBackup) ? ui.greenColor : ui.secondaryText
+                            text: qsTr("Undo: %1").arg(String(confirmActionDialog.safety.reversibilityText || ""))
+                        }
+                    }
                 }
 
                 // Cascade removal block or warning
@@ -451,11 +585,13 @@ Item {
         }
     }
 
-    // --- 4. Recent Backups Restore Sheet ---
+    // --- 4. Two-Tab History & Backups Sheet (Backups + Diff-Before-Restore | Activity History) ---
     Popup {
         id: backupsDialog
         objectName: "backupsDialog"
         anchors.centerIn: Overlay.overlay
+        width: Overlay.overlay ? Math.min(720, Overlay.overlay.width - 48) : 680
+        height: Overlay.overlay ? Math.min(580, Overlay.overlay.height - 64) : 520
         modal: true
         focus: true
         padding: 20
@@ -468,23 +604,98 @@ Item {
             radius: theme.radius
         }
 
-        ColumnLayout {
-            implicitWidth: 560
+        contentItem: ColumnLayout {
             spacing: 12
             LayoutMirroring.enabled: root.rightToLeft
             LayoutMirroring.childrenInherit: true
 
+            // Top Header: Segmented Tab Switcher + Storage Badge + Actions
             RowLayout {
                 Layout.fillWidth: true
+                spacing: 8
+
+                Rectangle {
+                    implicitWidth: histTabRow.implicitWidth + 4
+                    implicitHeight: 28
+                    radius: ui.pillRadius
+                    color: ui.recessedColor
+                    border.width: 1
+                    border.color: ui.controlBorder
+
+                    RowLayout {
+                        id: histTabRow
+                        anchors.centerIn: parent
+                        spacing: 2
+
+                        Rectangle {
+                            objectName: "historyBackupsTab"
+                            implicitWidth: bkTabLbl.implicitWidth + 14
+                            implicitHeight: 24
+                            radius: ui.pillRadius
+                            color: root.historyTab === 0 ? theme.accent : "transparent"
+
+                            Label {
+                                id: bkTabLbl
+                                anchors.centerIn: parent
+                                text: qsTr("Backups (%1)").arg(ui.formatNumber(backend.recentBackups.length))
+                                font.pixelSize: ui.fontCaption
+                                font.weight: root.historyTab === 0 ? Font.DemiBold : Font.Normal
+                                color: root.historyTab === 0 ? theme.accentForeground : ui.secondaryText
+                            }
+
+                            MouseArea {
+                                anchors.fill: parent
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: root.historyTab = 0
+                            }
+                        }
+
+                        Rectangle {
+                            objectName: "historyActivityTab"
+                            implicitWidth: actTabLbl.implicitWidth + 14
+                            implicitHeight: 24
+                            radius: ui.pillRadius
+                            color: root.historyTab === 1 ? theme.accent : "transparent"
+
+                            Label {
+                                id: actTabLbl
+                                anchors.centerIn: parent
+                                text: qsTr("Activity History (%1)").arg(ui.formatNumber(backend.actionHistory.length))
+                                font.pixelSize: ui.fontCaption
+                                font.weight: root.historyTab === 1 ? Font.DemiBold : Font.Normal
+                                color: root.historyTab === 1 ? theme.accentForeground : ui.secondaryText
+                            }
+
+                            MouseArea {
+                                anchors.fill: parent
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: root.historyTab = 1
+                            }
+                        }
+                    }
+                }
 
                 Label {
-                    Layout.fillWidth: true
-                    text: qsTr("Recent Backups")
-                    font.pixelSize: ui.fontHeading
-                    font.weight: Font.DemiBold
-                    color: theme.foreground
+                    visible: root.historyTab === 0 && backend.backupsTotalBytes > 0
+                    font.pixelSize: ui.fontMicro
+                    color: ui.tertiaryText
+                    text: ui.formatBytes(backend.backupsTotalBytes)
                 }
+
+                Item { Layout.fillWidth: true }
+
                 OmakitButton {
+                    visible: root.historyTab === 0 && backend.recentBackups.length > 10
+                    compact: true
+                    text: qsTr("Prune Old")
+                    onClicked: backend.pruneBackups(10, 0)
+                    ToolTip.visible: hovered
+                    ToolTip.delay: 400
+                    ToolTip.text: qsTr("Keep the 10 most recent backups and remove older snapshots")
+                }
+
+                OmakitButton {
+                    visible: root.historyTab === 0
                     compact: true
                     text: qsTr("Open Folder")
                     onClicked: backend.revealPath(backend.defaultBackupDir)
@@ -497,77 +708,425 @@ Item {
                 color: ui.borderColor
             }
 
-            Label {
+            // Tab 0: Backups List with Inline Diff-Before-Restore & 2-Step Confirmation
+            Item {
+                visible: root.historyTab === 0
                 Layout.fillWidth: true
-                visible: backend.recentBackups.length === 0
-                horizontalAlignment: Text.AlignHCenter
-                padding: 24
-                text: qsTr("No backups saved yet. Snapshots are created automatically before reverting configs or removing local files.")
-                wrapMode: Text.Wrap
-                font.pixelSize: ui.fontBody
-                color: ui.secondaryText
-            }
+                Layout.fillHeight: true
 
-            ListView {
-                Layout.fillWidth: true
-                Layout.preferredHeight: Math.min(320, Math.max(80, backend.recentBackups.length * 64))
-                visible: backend.recentBackups.length > 0
-                clip: true
-                spacing: 6
-                model: backend.recentBackups
-                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+                Label {
+                    anchors.centerIn: parent
+                    width: parent.width - 48
+                    visible: backend.recentBackups.length === 0
+                    horizontalAlignment: Text.AlignHCenter
+                    text: qsTr("No backups saved yet. Snapshots are created automatically before reverting configs or removing local files.")
+                    wrapMode: Text.Wrap
+                    font.pixelSize: ui.fontBody
+                    color: ui.secondaryText
+                }
 
-                delegate: Rectangle {
-                    required property var modelData
-                    width: ListView.view.width
-                    height: 58
-                    radius: ui.pillRadius
-                    color: ui.surfaceColor
-                    border.width: 1
-                    border.color: ui.borderColor
+                ListView {
+                    anchors.fill: parent
+                    visible: backend.recentBackups.length > 0
+                    clip: true
+                    spacing: 8
+                    model: backend.recentBackups
+                    boundsBehavior: Flickable.StopAtBounds
+                    ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
 
-                    RowLayout {
-                        anchors.fill: parent
-                        anchors.leftMargin: 12
-                        anchors.rightMargin: 12
-                        spacing: 10
+                    delegate: Rectangle {
+                        id: bkCard
+                        required property var modelData
+                        readonly property string bid: String(modelData.backupId || "")
+                        readonly property bool isExpanded: root.expandedBackupId === bid
+                        readonly property bool isConfirming: root.confirmRestoreId === bid
+                        readonly property var pathsList: modelData.paths || []
+
+                        width: ListView.view.width
+                        implicitHeight: bkCardCol.implicitHeight + 20
+                        radius: ui.pillRadius
+                        color: ui.surfaceColor
+                        border.width: 1
+                        border.color: isExpanded ? ui.alpha(theme.accent, 0.45) : ui.borderColor
 
                         ColumnLayout {
-                            Layout.fillWidth: true
-                            spacing: 2
+                            id: bkCardCol
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.top: parent.top
+                            anchors.margins: 10
+                            spacing: 8
 
-                            Label {
+                            RowLayout {
                                 Layout.fillWidth: true
-                                elide: Text.ElideRight
-                                text: modelData.itemName || modelData.itemId
-                                font.pixelSize: ui.fontBody
-                                font.weight: Font.DemiBold
-                                color: theme.foreground
-                            }
-                            Label {
-                                Layout.fillWidth: true
-                                elide: Text.ElideRight
-                                text: ui.formatTimestamp(modelData.createdAt || "")
-                                font.pixelSize: ui.fontCaption
-                                color: ui.secondaryText
-                            }
-                        }
+                                spacing: 8
 
-                        OmakitButton {
-                            compact: true
-                            text: qsTr("Restore")
-                            onClicked: {
-                                backend.restoreBackup(modelData.backupId)
-                                backupsDialog.close()
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 2
+
+                                    Label {
+                                        Layout.fillWidth: true
+                                        elide: Text.ElideRight
+                                        text: String(bkCard.modelData.itemName || bkCard.modelData.itemId || "")
+                                        font.pixelSize: ui.fontBody
+                                        font.weight: Font.DemiBold
+                                        color: theme.foreground
+                                    }
+
+                                    Label {
+                                        Layout.fillWidth: true
+                                        elide: Text.ElideRight
+                                        font.pixelSize: ui.fontCaption
+                                        color: ui.secondaryText
+                                        text: {
+                                            const ts = String(bkCard.modelData.createdAt || "")
+                                            const sz = Number(bkCard.modelData.sizeBytes || 0)
+                                            const base = ts ? qsTr("%1 · %2").arg(ui.formatRelativeTime(ts)).arg(ui.formatTimestamp(ts)) : ""
+                                            return sz > 0 ? qsTr("%1 · %2").arg(base).arg(ui.formatBytes(sz)) : base
+                                        }
+                                    }
+                                }
+
+                                OmakitButton {
+                                    compact: true
+                                    text: bkCard.isExpanded ? qsTr("Hide Diff") : qsTr("Preview Diff")
+                                    onClicked: root.toggleBackupDiff(bkCard.bid)
+                                }
+
+                                OmakitButton {
+                                    visible: !bkCard.isConfirming
+                                    compact: true
+                                    highlighted: true
+                                    text: qsTr("Restore")
+                                    onClicked: root.confirmRestoreId = bkCard.bid
+                                }
+
+                                OmakitButton {
+                                    visible: bkCard.isConfirming
+                                    compact: true
+                                    text: qsTr("Cancel")
+                                    onClicked: root.confirmRestoreId = ""
+                                }
+
+                                OmakitButton {
+                                    visible: bkCard.isConfirming
+                                    compact: true
+                                    highlighted: true
+                                    danger: true
+                                    text: qsTr("Confirm Restore")
+                                    onClicked: {
+                                        root.confirmRestoreId = ""
+                                        backend.restoreBackup(bkCard.bid)
+                                        backupsDialog.close()
+                                    }
+                                }
+
+                                ToolButton {
+                                    implicitWidth: 24
+                                    implicitHeight: 24
+                                    padding: 0
+                                    text: "×"
+                                    font.pixelSize: ui.fontBody
+                                    Material.roundedScale: theme.radius
+                                    focusPolicy: Qt.NoFocus
+                                    ToolTip.visible: hovered
+                                    ToolTip.delay: 400
+                                    ToolTip.text: qsTr("Delete backup snapshot")
+                                    onClicked: {
+                                        if (root.expandedBackupId === bkCard.bid) {
+                                            root.expandedBackupId = ""
+                                            root.expandedBackupDiff = ({})
+                                        }
+                                        backend.deleteBackup(bkCard.bid)
+                                    }
+                                }
+                            }
+
+                            // Affected paths chips
+                            Flow {
+                                Layout.fillWidth: true
+                                visible: bkCard.pathsList.length > 0
+                                spacing: 4
+
+                                Repeater {
+                                    model: bkCard.pathsList
+                                    delegate: Rectangle {
+                                        required property var modelData
+                                        implicitWidth: Math.min(bkCardCol.width, bkPathLbl.implicitWidth + 10)
+                                        implicitHeight: 20
+                                        radius: ui.pillRadius
+                                        color: ui.recessedColor
+                                        border.width: 1
+                                        border.color: ui.borderColor
+
+                                        Label {
+                                            id: bkPathLbl
+                                            anchors.centerIn: parent
+                                            width: Math.min(implicitWidth, parent.width - 10)
+                                            elide: Text.ElideMiddle
+                                            font.family: ui.monoFont
+                                            font.pixelSize: ui.fontMicro
+                                            color: ui.secondaryText
+                                            LayoutMirroring.enabled: false
+                                            text: String(modelData)
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Inline Diff-Before-Restore Preview
+                            Rectangle {
+                                visible: bkCard.isExpanded
+                                Layout.fillWidth: true
+                                implicitHeight: bkDiffCol.implicitHeight + 16
+                                radius: ui.pillRadius
+                                color: ui.recessedColor
+                                border.width: 1
+                                border.color: ui.borderColor
+
+                                ColumnLayout {
+                                    id: bkDiffCol
+                                    anchors.left: parent.left
+                                    anchors.right: parent.right
+                                    anchors.top: parent.top
+                                    anchors.margins: 8
+                                    spacing: 8
+
+                                    Label {
+                                        Layout.fillWidth: true
+                                        visible: !Boolean(root.expandedBackupDiff.ok)
+                                        wrapMode: Text.Wrap
+                                        font.pixelSize: ui.fontCaption
+                                        color: ui.redColor
+                                        text: String(root.expandedBackupDiff.error || qsTr("Could not compute restore diff."))
+                                    }
+
+                                    Repeater {
+                                        model: Boolean(root.expandedBackupDiff.ok) && root.expandedBackupDiff.entries
+                                               ? root.expandedBackupDiff.entries
+                                               : []
+
+                                        delegate: ColumnLayout {
+                                            id: diffEntryCol
+                                            required property var modelData
+                                            readonly property string entrySt: String(modelData.status || "")
+                                            readonly property color entryCol: root.backupStatusColor(entrySt)
+                                            Layout.fillWidth: true
+                                            spacing: 4
+
+                                            RowLayout {
+                                                Layout.fillWidth: true
+                                                spacing: 6
+
+                                                Label {
+                                                    Layout.fillWidth: true
+                                                    elide: Text.ElideMiddle
+                                                    font.family: ui.monoFont
+                                                    font.pixelSize: ui.fontCaption
+                                                    color: theme.foreground
+                                                    LayoutMirroring.enabled: false
+                                                    text: String(diffEntryCol.modelData.displayPath || diffEntryCol.modelData.path || "")
+                                                }
+
+                                                Label {
+                                                    visible: Number(diffEntryCol.modelData.addedLines || 0) > 0
+                                                    font.family: ui.monoFont
+                                                    font.pixelSize: ui.fontMicro
+                                                    color: ui.greenColor
+                                                    text: "+%1".arg(ui.formatNumber(diffEntryCol.modelData.addedLines))
+                                                }
+
+                                                Label {
+                                                    visible: Number(diffEntryCol.modelData.removedLines || 0) > 0
+                                                    font.family: ui.monoFont
+                                                    font.pixelSize: ui.fontMicro
+                                                    color: ui.redColor
+                                                    text: "-%1".arg(ui.formatNumber(diffEntryCol.modelData.removedLines))
+                                                }
+
+                                                Rectangle {
+                                                    implicitWidth: entStLbl.implicitWidth + 8
+                                                    implicitHeight: 18
+                                                    radius: ui.pillRadius
+                                                    color: ui.alpha(diffEntryCol.entryCol, ui.pillAlpha)
+
+                                                    Label {
+                                                        id: entStLbl
+                                                        anchors.centerIn: parent
+                                                        font.pixelSize: ui.fontMicro
+                                                        color: diffEntryCol.entryCol
+                                                        text: root.backupStatusLabel(diffEntryCol.entrySt)
+                                                    }
+                                                }
+                                            }
+
+                                            TextEdit {
+                                                visible: Boolean(diffEntryCol.modelData.unifiedDiff && String(diffEntryCol.modelData.unifiedDiff).length > 0)
+                                                Layout.fillWidth: true
+                                                readOnly: true
+                                                selectByMouse: true
+                                                textFormat: TextEdit.RichText
+                                                wrapMode: TextEdit.WrapAnywhere
+                                                font.family: ui.monoFont
+                                                font.pixelSize: ui.fontMicro
+                                                color: theme.foreground
+                                                selectionColor: ui.selectionColor
+                                                selectedTextColor: theme.foreground
+                                                LayoutMirroring.enabled: false
+                                                text: ui.diffToRichHtml(String(diffEntryCol.modelData.unifiedDiff || ""), 80)
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
 
+            // Tab 1: Durable Activity History Ledger (history.jsonl)
+            Item {
+                visible: root.historyTab === 1
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+
+                Label {
+                    anchors.centerIn: parent
+                    width: parent.width - 48
+                    visible: backend.actionHistory.length === 0
+                    horizontalAlignment: Text.AlignHCenter
+                    text: qsTr("No Omakit actions recorded yet. Completed installs, reverts, and restores will appear here.")
+                    wrapMode: Text.Wrap
+                    font.pixelSize: ui.fontBody
+                    color: ui.secondaryText
+                }
+
+                ListView {
+                    anchors.fill: parent
+                    visible: backend.actionHistory.length > 0
+                    clip: true
+                    spacing: 6
+                    model: backend.actionHistory
+                    boundsBehavior: Flickable.StopAtBounds
+                    ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+                    delegate: Rectangle {
+                        id: histRow
+                        required property var modelData
+                        readonly property bool ok: Boolean(modelData.success)
+                        readonly property color stColor: ok ? ui.greenColor : ui.redColor
+
+                        width: ListView.view.width
+                        implicitHeight: histRowInner.implicitHeight + 16
+                        radius: ui.pillRadius
+                        color: ui.surfaceColor
+                        border.width: 1
+                        border.color: ui.borderColor
+
+                        RowLayout {
+                            id: histRowInner
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.top: parent.top
+                            anchors.margins: 8
+                            spacing: 10
+
+                            Label {
+                                Layout.preferredWidth: 16
+                                horizontalAlignment: Text.AlignHCenter
+                                font.pixelSize: ui.fontBody
+                                font.bold: true
+                                color: histRow.stColor
+                                text: histRow.ok ? "✓" : "✕"
+                            }
+
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                spacing: 2
+
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 6
+
+                                    Label {
+                                        Layout.fillWidth: true
+                                        elide: Text.ElideRight
+                                        font.pixelSize: ui.fontBody
+                                        font.weight: Font.DemiBold
+                                        color: theme.foreground
+                                        text: String(histRow.modelData.itemName || histRow.modelData.itemId || "")
+                                    }
+
+                                    Rectangle {
+                                        implicitWidth: hActLbl.implicitWidth + 8
+                                        implicitHeight: 18
+                                        radius: ui.pillRadius
+                                        color: ui.alpha(histRow.stColor, ui.pillAlpha)
+
+                                        Label {
+                                            id: hActLbl
+                                            anchors.centerIn: parent
+                                            font.pixelSize: ui.fontMicro
+                                            color: histRow.stColor
+                                            text: ui.actionLabel(String(histRow.modelData.action || ""))
+                                        }
+                                    }
+                                }
+
+                                Label {
+                                    Layout.fillWidth: true
+                                    elide: Text.ElideRight
+                                    font.pixelSize: ui.fontCaption
+                                    color: ui.secondaryText
+                                    text: {
+                                        const ts = String(histRow.modelData.timestamp || "")
+                                        const dur = ui.formatDurationMs(histRow.modelData.durationMs)
+                                        const base = ts ? qsTr("%1 · %2").arg(ui.formatRelativeTime(ts)).arg(ui.formatTimestamp(ts)) : ""
+                                        return dur ? qsTr("%1 · %2").arg(base).arg(dur) : base
+                                    }
+                                }
+
+                                Label {
+                                    Layout.fillWidth: true
+                                    visible: Boolean(histRow.modelData.errorText && String(histRow.modelData.errorText).length > 0)
+                                    wrapMode: Text.Wrap
+                                    font.pixelSize: ui.fontCaption
+                                    color: ui.redColor
+                                    text: String(histRow.modelData.errorText || "")
+                                }
+                            }
+
+                            OmakitButton {
+                                visible: Boolean(histRow.modelData.backupId && String(histRow.modelData.backupId).length > 0)
+                                compact: true
+                                text: qsTr("View Backup")
+                                onClicked: {
+                                    const bid = String(histRow.modelData.backupId)
+                                    root.historyTab = 0
+                                    root.expandedBackupId = bid
+                                    root.expandedBackupDiff = backend.previewBackupDiff(bid)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Dialog Footer
             RowLayout {
                 Layout.fillWidth: true
+                spacing: 8
+
+                OmakitButton {
+                    visible: root.historyTab === 1 && backend.actionHistory.length > 0
+                    compact: true
+                    text: qsTr("Clear History")
+                    onClicked: backend.clearActionHistory()
+                }
+
                 Item { Layout.fillWidth: true }
+
                 OmakitButton {
                     text: qsTr("Close")
                     onClicked: backupsDialog.close()
