@@ -12,6 +12,7 @@
 #include <QTextStream>
 
 #include <algorithm>
+#include <optional>
 #include <sys/stat.h>
 
 namespace omakit {
@@ -477,7 +478,9 @@ bool isEtcOrFstabItem(const CustomizationItem &item, const SystemPaths &paths) {
         return false;
     }
     if (item.id.startsWith(QLatin1String("fstab:")) || item.id.startsWith(QLatin1String("etc:"))
+        || item.id.startsWith(QLatin1String("service-dropin:system/"))
         || item.subcategory == QLatin1String("fstab") || item.subcategory == QLatin1String("etc-file")
+        || item.subcategory == QLatin1String("system-dropin")
         || item.source.type == QLatin1String("etc-fstab") || item.source.type == QLatin1String("etc-file")) {
         return true;
     }
@@ -489,6 +492,134 @@ bool isEtcOrFstabItem(const CustomizationItem &item, const SystemPaths &paths) {
         }
     }
     return false;
+}
+
+bool isValidFlatpakId(const QString &id) {
+    static const QRegularExpression re(QStringLiteral("^[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)+$"));
+    return !id.isEmpty() && !id.startsWith(QLatin1Char('-')) && !id.contains(QLatin1String(".."))
+           && re.match(id).hasMatch();
+}
+
+// Builds a safe, atomic user-space payload write ActionStep if `item` carries
+// bundle/embedded payloadFiles, configDiff.content, or reconstructable configDiff.unifiedDiff.
+// Strictly refuses any target outside $HOME or inside /etc, /usr, /boot, /opt, /usr/share/omarchy.
+std::optional<ActionStep> buildPayloadApplyStep(const CustomizationItem &item, ActionKind action,
+                                                const ManifestDocument &contextDoc, const SystemPaths &paths,
+                                                QStringList &warningsOut) {
+    if (isEtcOrFstabItem(item, paths) || item.source.type == QLatin1String("external-installer")
+        || item.subcategory == QLatin1String("/usr/local/bin")) {
+        return std::nullopt;
+    }
+
+    const QString homeClean = QDir::cleanPath(paths.homeDir);
+    if (homeClean.isEmpty())
+        return std::nullopt;
+
+    auto validateHomeTarget = [&](const QString &rawTarget, QString &expandedOut) -> bool {
+        if (rawTarget.isEmpty() || rawTarget.contains(QLatin1Char('*')) || rawTarget.contains(QLatin1Char('?'))
+            || rawTarget.contains(QLatin1String(".."))) {
+            return false;
+        }
+        const QString expanded = QDir::cleanPath(paths.expandHome(rawTarget));
+        if (expanded == homeClean || !isPathWithin(expanded, homeClean)
+            || ActionPlanner::isProtectedSystemPath(expanded, paths)) {
+            appendUnique(warningsOut,
+                         QStringLiteral("Blocked unsafe payload target outside $HOME: %1").arg(rawTarget));
+            return false;
+        }
+        expandedOut = expanded;
+        return true;
+    };
+
+    QList<PayloadWriteOp> ops;
+    const QString bundleRootClean =
+        contextDoc.bundleRootDir.isEmpty() ? QString() : QDir::cleanPath(contextDoc.bundleRootDir);
+
+    if (!item.payloadFiles.isEmpty()) {
+        for (const PayloadFile &pf : item.payloadFiles) {
+            QString expanded;
+            if (!validateHomeTarget(pf.targetPath, expanded))
+                return std::nullopt;
+            PayloadWriteOp op;
+            op.targetPath = expanded;
+            op.mode = pf.mode > 0 ? pf.mode : 0644;
+            if (!pf.bundleRelPath.isEmpty() && !bundleRootClean.isEmpty()
+                && ActionPlanner::isSafeRelativePath(pf.bundleRelPath)) {
+                const QString cleanSrc = QDir::cleanPath(bundleRootClean + QLatin1Char('/') + pf.bundleRelPath);
+                if (isPathWithin(cleanSrc, bundleRootClean) && QFileInfo(cleanSrc).isFile()) {
+                    op.sourceFile = cleanSrc;
+                }
+            }
+            if (op.sourceFile.isEmpty()) {
+                if (pf.content.isEmpty())
+                    continue;
+                op.content = pf.content;
+            }
+            ops.append(op);
+        }
+    }
+
+    if (ops.isEmpty() && !item.paths.isEmpty()) {
+        QString expanded;
+        if (!validateHomeTarget(item.paths.constFirst(), expanded))
+            return std::nullopt;
+        const int defaultMode = (item.category == QLatin1String("hooks") || item.category == QLatin1String("binaries"))
+                                    ? 0755
+                                    : 0644;
+        if (!item.configDiff.content.isEmpty()) {
+            PayloadWriteOp op;
+            op.targetPath = expanded;
+            op.content = item.configDiff.content;
+            op.mode = defaultMode;
+            ops.append(op);
+        } else if (!item.configDiff.unifiedDiff.isEmpty()) {
+            const QString rawTarget = item.paths.constFirst();
+            QString stockPath = item.configDiff.stockPath;
+            if (stockPath.isEmpty() && rawTarget.startsWith(QLatin1String("~/.config/")))
+                stockPath = paths.omarchyShareDir + QStringLiteral("/config/") + rawTarget.mid(10);
+            else if (stockPath.isEmpty() && rawTarget == QLatin1String("~/.bashrc"))
+                stockPath = paths.omarchyShareDir + QStringLiteral("/default/bashrc");
+            if (!stockPath.isEmpty() && QFileInfo(stockPath).isFile()) {
+                PayloadWriteOp op;
+                op.targetPath = expanded;
+                op.patchBaseFile = stockPath;
+                op.unifiedDiff = item.configDiff.unifiedDiff;
+                op.mode = defaultMode;
+                ops.append(op);
+            }
+        }
+    }
+
+    if (ops.isEmpty())
+        return std::nullopt;
+
+    ActionStep s;
+    s.id = item.id + QStringLiteral(":apply-payload");
+    s.label = QStringLiteral("Apply %1").arg(item.name);
+    s.description = ops.size() == 1
+                        ? QStringLiteral("Backup and atomically write %1").arg(paths.tildePath(ops.first().targetPath))
+                        : QStringLiteral("Backup and atomically write %1 user file(s) under ~").arg(ops.size());
+    s.itemId = item.id;
+    s.category = item.category;
+    s.action = action;
+    s.program = QStringLiteral("omakit:write-payload");
+    s.payloadWrites = ops;
+    s.requiresElevation = false;
+    s.isDestructive = false;
+    for (const PayloadWriteOp &op : ops)
+        appendUnique(s.backupPaths, op.targetPath);
+    if (ops.size() == 1) {
+        s.commandPreview = QStringLiteral("write %1 (mode 0%2, auto-backup)")
+                               .arg(paths.tildePath(ops.first().targetPath))
+                               .arg(ops.first().mode, 0, 8);
+    } else {
+        s.commandPreview = QStringLiteral("write %1 file(s) under %2 (auto-backup)")
+                               .arg(ops.size())
+                               .arg(!item.paths.isEmpty() ? item.paths.constFirst() : QStringLiteral("~"));
+    }
+    if (!item.id.isEmpty())
+        s.affectedItemIds = {item.id};
+    return s;
 }
 
 bool isPacmanInstallStep(const ActionStep &s, const SystemPaths &paths, QStringList *pkgsOut = nullptr) {
@@ -558,11 +689,11 @@ int installRank(const ActionStep &s, const SystemPaths &paths) {
         return 3;
     if (s.category == QLatin1String("languages"))
         return 4;
-    if (s.category == QLatin1String("themes"))
+    if (s.category == QLatin1String("themes") || s.category == QLatin1String("fonts"))
         return 5;
     if (s.category == QLatin1String("plugins"))
         return 6;
-    if (s.category == QLatin1String("hooks"))
+    if (s.category == QLatin1String("hooks") || s.category == QLatin1String("configs"))
         return 7;
     if (s.category == QLatin1String("webapps"))
         return 8;
@@ -590,7 +721,7 @@ int uninstallRank(const ActionStep &s, const SystemPaths &paths) {
         return 5;
     if (s.category == QLatin1String("plugins"))
         return 6;
-    if (s.category == QLatin1String("themes"))
+    if (s.category == QLatin1String("themes") || s.category == QLatin1String("fonts"))
         return 7;
     if (s.category == QLatin1String("configs"))
         return 8;
@@ -896,6 +1027,47 @@ ActionPlan ActionPlanner::planItem(const CustomizationItem &item, ActionKind act
     }
 
     const QString &cat = item.category;
+
+    // =========================================================================
+    // 0b. FLATPAK PACKAGES
+    // =========================================================================
+    if (item.id.startsWith(QLatin1String("flatpak:")) || item.subcategory == QLatin1String("flatpak")
+        || item.source.type == QLatin1String("flatpak")) {
+        const QString detailId = item.details.value(QStringLiteral("flatpak_id")).toString();
+        const QString appId = (item.id.startsWith(QLatin1String("flatpak:"))
+                                   ? item.id.mid(8)
+                                   : (!detailId.isEmpty() ? detailId : item.name))
+                                  .trimmed();
+        if (!isValidFlatpakId(appId)) {
+            appendUnique(plan.warnings, QStringLiteral("Invalid Flatpak application ID: %1").arg(appId));
+            plan.steps.append(makeManualStep(item, ActionKind::Manual, item.name,
+                                             QStringLiteral("Invalid Flatpak identifier")));
+            finalizePlanStats(plan);
+            return plan;
+        }
+        const QString origin = !item.source.repo.isEmpty()
+                                   ? item.source.repo.trimmed()
+                                   : item.details.value(QStringLiteral("origin")).toString().trimmed();
+        if (action == ActionKind::Install || action == ActionKind::RestoreStock) {
+            QStringList args{QStringLiteral("install"), QStringLiteral("-y"), QStringLiteral("--noninteractive")};
+            if (!origin.isEmpty() && isValidSafeToken(origin))
+                args << origin;
+            args << appId;
+            plan.steps.append(makeStep(item, action, QStringLiteral("flatpak-install"),
+                                       QStringLiteral("Install Flatpak %1").arg(item.name),
+                                       QStringLiteral("Install Flatpak application"), m_paths.flatpakBin, args));
+        } else {
+            ActionStep s = makeStep(item, ActionKind::Uninstall, QStringLiteral("flatpak-uninstall"),
+                                    QStringLiteral("Uninstall Flatpak %1").arg(item.name),
+                                    QStringLiteral("Remove Flatpak application"), m_paths.flatpakBin,
+                                    {QStringLiteral("uninstall"), QStringLiteral("-y"),
+                                     QStringLiteral("--noninteractive"), appId});
+            s.isDestructive = true;
+            plan.steps.append(s);
+        }
+        finalizePlanStats(plan);
+        return plan;
+    }
 
     // =========================================================================
     // 1. PACKAGES
@@ -1334,28 +1506,39 @@ ActionPlan ActionPlanner::planItem(const CustomizationItem &item, ActionKind act
                 }
             } else if (item.source.type == QLatin1String("cloned-stock-plugin")
                        || item.subcategory == QLatin1String("cloned-stock-plugin")) {
-                QString baseId = item.details.value(QStringLiteral("clonedFrom")).toString();
-                if (baseId.isEmpty() && !item.reinstall.commands.isEmpty()) {
-                    static const QRegularExpression cloneRe(QStringLiteral("plugin\\s+clone\\s+([A-Za-z0-9._-]+)"));
-                    const auto m = cloneRe.match(item.reinstall.commands.constFirst());
-                    if (m.hasMatch())
-                        baseId = m.captured(1);
-                }
-                if (baseId.isEmpty())
-                    baseId = QStringLiteral("omarchy.") + pluginId.section(QLatin1Char('.'), -1);
-
-                if (isValidPluginId(baseId)) {
-                    plan.steps.append(makeStep(item, action, QStringLiteral("plugin-clone"),
-                                               QStringLiteral("Clone stock plugin %1").arg(baseId),
-                                               QStringLiteral("Create editable local clone of built-in plugin"),
-                                               m_paths.omarchyBin,
-                                               {QStringLiteral("plugin"), QStringLiteral("clone"), baseId}));
-                    appendUnique(plan.warnings,
-                                 QStringLiteral("Custom edits inside '%1' must be re-applied manually after cloning '%2'.")
-                                     .arg(pluginId, baseId));
+                if (const auto payloadStep = buildPayloadApplyStep(item, action, contextDoc, m_paths, plan.warnings)) {
+                    plan.steps.append(*payloadStep);
+                    if (item.active) {
+                        plan.steps.append(makeStep(item, action, QStringLiteral("plugin-enable"),
+                                                   QStringLiteral("Enable plugin %1").arg(pluginId),
+                                                   QStringLiteral("Enable restored plugin in Omarchy shell"),
+                                                   m_paths.omarchyBin,
+                                                   {QStringLiteral("plugin"), QStringLiteral("enable"), pluginId}));
+                    }
                 } else {
-                    plan.steps.append(makeManualStep(item, ActionKind::Manual, item.name,
-                                                     QStringLiteral("Clone base plugin manually")));
+                    QString baseId = item.details.value(QStringLiteral("clonedFrom")).toString();
+                    if (baseId.isEmpty() && !item.reinstall.commands.isEmpty()) {
+                        static const QRegularExpression cloneRe(QStringLiteral("plugin\\s+clone\\s+([A-Za-z0-9._-]+)"));
+                        const auto m = cloneRe.match(item.reinstall.commands.constFirst());
+                        if (m.hasMatch())
+                            baseId = m.captured(1);
+                    }
+                    if (baseId.isEmpty())
+                        baseId = QStringLiteral("omarchy.") + pluginId.section(QLatin1Char('.'), -1);
+
+                    if (isValidPluginId(baseId)) {
+                        plan.steps.append(makeStep(item, action, QStringLiteral("plugin-clone"),
+                                                   QStringLiteral("Clone stock plugin %1").arg(baseId),
+                                                   QStringLiteral("Create editable local clone of built-in plugin"),
+                                                   m_paths.omarchyBin,
+                                                   {QStringLiteral("plugin"), QStringLiteral("clone"), baseId}));
+                        appendUnique(plan.warnings,
+                                     QStringLiteral("Custom edits inside '%1' must be re-applied manually after cloning '%2'.")
+                                         .arg(pluginId, baseId));
+                    } else {
+                        plan.steps.append(makeManualStep(item, ActionKind::Manual, item.name,
+                                                         QStringLiteral("Clone base plugin manually")));
+                    }
                 }
             } else if (item.source.type == QLatin1String("bundled-by-package")
                        || item.subcategory == QLatin1String("bundled-by-package")) {
@@ -1364,10 +1547,21 @@ ActionPlan ActionPlanner::planItem(const CustomizationItem &item, ActionKind act
                     QStringLiteral("Plugin '%1' is bundled with its parent package; install the owning package.")
                         .arg(pluginId)));
             } else {
-                plan.steps.append(makeManualStep(
-                    item, ActionKind::Manual, QStringLiteral("Local plugin: %1").arg(pluginId),
-                    QStringLiteral("Local plugin '%1' has no upstream git URL; copy %2 manually.")
-                        .arg(pluginId, m_paths.tildePath(pluginDir))));
+                if (const auto payloadStep = buildPayloadApplyStep(item, action, contextDoc, m_paths, plan.warnings)) {
+                    plan.steps.append(*payloadStep);
+                    if (item.active) {
+                        plan.steps.append(makeStep(item, action, QStringLiteral("plugin-enable"),
+                                                   QStringLiteral("Enable plugin %1").arg(pluginId),
+                                                   QStringLiteral("Enable restored plugin in Omarchy shell"),
+                                                   m_paths.omarchyBin,
+                                                   {QStringLiteral("plugin"), QStringLiteral("enable"), pluginId}));
+                    }
+                } else {
+                    plan.steps.append(makeManualStep(
+                        item, ActionKind::Manual, QStringLiteral("Local plugin: %1").arg(pluginId),
+                        QStringLiteral("Local plugin '%1' has no upstream git URL; copy %2 manually.")
+                            .arg(pluginId, m_paths.tildePath(pluginDir))));
+                }
             }
             finalizePlanStats(plan);
             return plan;
@@ -1487,10 +1681,26 @@ ActionPlan ActionPlanner::planItem(const CustomizationItem &item, ActionKind act
                                                      QStringLiteral("Install theme edition '%1' manually").arg(slug)));
                 }
             } else {
-                plan.steps.append(makeManualStep(
-                    item, ActionKind::Manual, QStringLiteral("Local theme: %1").arg(slug),
-                    QStringLiteral("Local theme/overlay '%1' has no upstream git URL; copy %2 manually.")
-                        .arg(slug, m_paths.tildePath(themeDir))));
+                if (const auto payloadStep = buildPayloadApplyStep(item, action, contextDoc, m_paths, plan.warnings)) {
+                    plan.steps.append(*payloadStep);
+                    const bool shouldActivate =
+                        item.active
+                        && (item.manifestStatus.isEmpty() || item.manifestStatus == QLatin1String("active"))
+                        && (item.checkInstalled.expected.isEmpty()
+                            || item.checkInstalled.expected == QLatin1String("active"));
+                    if (shouldActivate) {
+                        plan.steps.append(makeStep(item, action, QStringLiteral("theme-set"),
+                                                   QStringLiteral("Activate theme %1").arg(slug),
+                                                   QStringLiteral("Apply active theme via omarchy theme set"),
+                                                   m_paths.omarchyBin,
+                                                   {QStringLiteral("theme"), QStringLiteral("set"), slug}));
+                    }
+                } else {
+                    plan.steps.append(makeManualStep(
+                        item, ActionKind::Manual, QStringLiteral("Local theme: %1").arg(slug),
+                        QStringLiteral("Local theme/overlay '%1' has no upstream git URL; copy %2 manually.")
+                            .arg(slug, m_paths.tildePath(themeDir))));
+                }
             }
             finalizePlanStats(plan);
             return plan;
@@ -1559,7 +1769,9 @@ ActionPlan ActionPlanner::planItem(const CustomizationItem &item, ActionKind act
             QString hookType = rel.section(QLatin1Char('/'), 0, 0);
             if (hookType.endsWith(QLatin1String(".d")))
                 hookType.chop(2);
-            if (QFileInfo::exists(hookPath) && isValidSafeToken(hookType)) {
+            if (const auto payloadStep = buildPayloadApplyStep(item, action, contextDoc, m_paths, plan.warnings)) {
+                plan.steps.append(*payloadStep);
+            } else if (QFileInfo::exists(hookPath) && isValidSafeToken(hookType)) {
                 plan.steps.append(makeStep(item, action, QStringLiteral("hook-install"),
                                            QStringLiteral("Install hook %1").arg(rel),
                                            QStringLiteral("Register hook script with omarchy hook install"),
@@ -1601,9 +1813,37 @@ ActionPlan ActionPlanner::planItem(const CustomizationItem &item, ActionKind act
     // =========================================================================
     if (cat == QLatin1String("configs") || item.id.startsWith(QLatin1String("config:"))) {
         if (action == ActionKind::Install || action == ActionKind::RestoreStock) {
-            plan.steps.append(makeManualStep(
-                item, ActionKind::Manual, QStringLiteral("Review & apply config: %1").arg(item.name),
-                QStringLiteral("User configs are never blindly overwritten on recreate; inspect the diff and apply changes manually.")));
+            if (const auto payloadStep = buildPayloadApplyStep(item, action, contextDoc, m_paths, plan.warnings)) {
+                plan.steps.append(*payloadStep);
+                const QString configRoot = QDir::cleanPath(m_paths.homeDir + QStringLiteral("/.config"));
+                const QString firstTarget = payloadStep->payloadWrites.first().targetPath;
+                if (isPathWithin(firstTarget, configRoot)) {
+                    const QString rel = firstTarget.mid(configRoot.size() + 1);
+                    if (rel.startsWith(QLatin1String("hypr/"))) {
+                        plan.steps.append(makeStep(item, action, QStringLiteral("hypr-reload"),
+                                                   QStringLiteral("Reload Hyprland configuration"),
+                                                   QStringLiteral("Apply updated Hyprland config"),
+                                                   m_paths.hyprctlBin, {QStringLiteral("reload")}));
+                    } else if (rel.startsWith(QLatin1String("foot/")) || rel.startsWith(QLatin1String("ghostty/"))
+                               || rel.startsWith(QLatin1String("alacritty/"))
+                               || rel.startsWith(QLatin1String("kitty/"))) {
+                        plan.steps.append(makeStep(item, action, QStringLiteral("restart-terminal"),
+                                                   QStringLiteral("Reload terminal configuration"),
+                                                   QStringLiteral("Apply updated terminal config"),
+                                                   m_paths.omarchyBin,
+                                                   {QStringLiteral("restart"), QStringLiteral("terminal")}));
+                    } else if (rel.startsWith(QLatin1String("tmux/"))) {
+                        plan.steps.append(makeStep(item, action, QStringLiteral("restart-tmux"),
+                                                   QStringLiteral("Reload tmux configuration"),
+                                                   QStringLiteral("Apply updated tmux config"), m_paths.omarchyBin,
+                                                   {QStringLiteral("restart"), QStringLiteral("tmux")}));
+                    }
+                }
+            } else {
+                plan.steps.append(makeManualStep(
+                    item, ActionKind::Manual, QStringLiteral("Review & apply config: %1").arg(item.name),
+                    QStringLiteral("No embedded or bundled file payload available; inspect the diff and apply changes manually.")));
+            }
             finalizePlanStats(plan);
             return plan;
         }
@@ -1717,6 +1957,102 @@ ActionPlan ActionPlanner::planItem(const CustomizationItem &item, ActionKind act
     }
 
     // =========================================================================
+    // 6b. USER SYSTEMD DROP-INS (~/.config/systemd/user/*.d/*.conf)
+    // =========================================================================
+    if (item.id.startsWith(QLatin1String("service-dropin:user/")) || item.subcategory == QLatin1String("user-dropin")) {
+        const QString rel = item.id.startsWith(QLatin1String("service-dropin:user/"))
+                                ? item.id.mid(20)
+                                : item.name;
+        if (!isSafeRelativePath(rel)) {
+            appendUnique(plan.warnings, QStringLiteral("Unsafe systemd drop-in path: %1").arg(rel));
+            plan.steps.append(makeManualStep(item, ActionKind::Manual, item.name,
+                                             QStringLiteral("Invalid systemd drop-in path")));
+            finalizePlanStats(plan);
+            return plan;
+        }
+        const QString dropPath = QDir::cleanPath(m_paths.homeDir + QStringLiteral("/.config/systemd/user/") + rel);
+        if (action == ActionKind::Install || action == ActionKind::RestoreStock) {
+            if (const auto payloadStep = buildPayloadApplyStep(item, action, contextDoc, m_paths, plan.warnings)) {
+                plan.steps.append(*payloadStep);
+                plan.steps.append(makeStep(item, action, QStringLiteral("user-daemon-reload"),
+                                           QStringLiteral("Reload systemd user daemon"),
+                                           QStringLiteral("Apply new systemd user drop-in"), m_paths.systemctlBin,
+                                           {QStringLiteral("--user"), QStringLiteral("daemon-reload")}));
+            } else {
+                plan.steps.append(makeManualStep(item, ActionKind::Manual, item.name,
+                                                 QStringLiteral("No drop-in content available; create %1 manually.")
+                                                     .arg(m_paths.tildePath(dropPath))));
+            }
+            finalizePlanStats(plan);
+            return plan;
+        }
+
+        ActionStep rmStep = makeStep(item, ActionKind::Uninstall, QStringLiteral("remove-user-dropin"),
+                                     QStringLiteral("Remove user drop-in %1").arg(rel),
+                                     QStringLiteral("Backup and remove custom systemd user drop-in"),
+                                     QStringLiteral("/usr/bin/rm"),
+                                     {QStringLiteral("-f"), QStringLiteral("--"), dropPath});
+        rmStep.isDestructive = true;
+        rmStep.backupPaths = {dropPath};
+        plan.steps.append(rmStep);
+        plan.steps.append(makeStep(item, ActionKind::Uninstall, QStringLiteral("user-daemon-reload"),
+                                   QStringLiteral("Reload systemd user daemon"),
+                                   QStringLiteral("Refresh systemd user configuration"), m_paths.systemctlBin,
+                                   {QStringLiteral("--user"), QStringLiteral("daemon-reload")}));
+        finalizePlanStats(plan);
+        return plan;
+    }
+
+    // =========================================================================
+    // 6c. USER FONTS (~/.local/share/fonts)
+    // =========================================================================
+    if (cat == QLatin1String("fonts") || item.id.startsWith(QLatin1String("font:"))) {
+        const QString fontsRoot = QDir::cleanPath(m_paths.homeDir + QStringLiteral("/.local/share/fonts"));
+        if (action == ActionKind::Install || action == ActionKind::RestoreStock) {
+            if (const auto payloadStep = buildPayloadApplyStep(item, action, contextDoc, m_paths, plan.warnings)) {
+                plan.steps.append(*payloadStep);
+                plan.steps.append(makeStep(item, action, QStringLiteral("fc-cache"),
+                                           QStringLiteral("Refresh user font cache"),
+                                           QStringLiteral("Run fc-cache -f to register installed fonts"),
+                                           QStringLiteral("/usr/bin/fc-cache"), {QStringLiteral("-f")}));
+            } else {
+                plan.steps.append(makeManualStep(item, ActionKind::Manual,
+                                                 QStringLiteral("Install font: %1").arg(item.name),
+                                                 QStringLiteral("Font files are not bundled; copy font files into ~/.local/share/fonts and run fc-cache -f.")));
+            }
+            finalizePlanStats(plan);
+            return plan;
+        }
+
+        const QString rawPath = !item.paths.isEmpty() ? item.paths.constFirst() : QString{};
+        const QString expanded = QDir::cleanPath(m_paths.expandHome(rawPath));
+        if (expanded.isEmpty() || expanded == fontsRoot || !isPathWithin(expanded, fontsRoot)
+            || isProtectedSystemPath(expanded, m_paths)) {
+            const QString msg = QStringLiteral("Refusing to remove unsafe font path: %1").arg(expanded);
+            appendUnique(plan.warnings, msg);
+            plan.steps.append(makeManualStep(item, ActionKind::Manual, item.name, msg));
+            finalizePlanStats(plan);
+            return plan;
+        }
+        const bool isDir = QFileInfo(expanded).isDir() || item.checkInstalled.expected == QLatin1String("directory");
+        ActionStep rmStep = makeStep(item, ActionKind::Uninstall, QStringLiteral("remove-user-font"),
+                                     QStringLiteral("Remove user font %1").arg(item.name),
+                                     QStringLiteral("Backup and remove custom user font(s)"),
+                                     QStringLiteral("/usr/bin/rm"),
+                                     {isDir ? QStringLiteral("-rf") : QStringLiteral("-f"), QStringLiteral("--"),
+                                      expanded});
+        rmStep.isDestructive = true;
+        rmStep.backupPaths = {expanded};
+        plan.steps.append(rmStep);
+        plan.steps.append(makeStep(item, ActionKind::Uninstall, QStringLiteral("fc-cache"),
+                                   QStringLiteral("Refresh user font cache"),
+                                   QStringLiteral("Update fontconfig cache after removing font"),
+                                   QStringLiteral("/usr/bin/fc-cache"), {QStringLiteral("-f")}));
+        finalizePlanStats(plan);
+        return plan;
+    }
+
+    // =========================================================================
     // 7. SERVICES
     // =========================================================================
     if (cat == QLatin1String("services") || item.id.startsWith(QLatin1String("service:"))) {
@@ -1758,21 +2094,37 @@ ActionPlan ActionPlanner::planItem(const CustomizationItem &item, ActionKind act
             QDir::cleanPath(m_paths.homeDir + QStringLiteral("/.config/systemd/user/") + unit);
 
         if (action == ActionKind::Install || action == ActionKind::RestoreStock) {
-            // If manifest specifies a custom unit path that isn't present on disk yet, don't fail blindly.
+            // If manifest specifies a custom unit path that isn't present on disk yet, install its
+            // payload automatically if available (strictly under $HOME); otherwise stay manual.
+            bool wroteUserUnit = false;
             if (!item.paths.isEmpty()) {
                 const QString declaredPath = QDir::cleanPath(m_paths.expandHome(item.paths.constFirst()));
                 const bool isCustomLocation =
                     declaredPath.startsWith(m_paths.homeDir + QStringLiteral("/.config/systemd/"))
                     || declaredPath.startsWith(QStringLiteral("/etc/systemd/"));
                 if (isCustomLocation && !QFileInfo::exists(declaredPath)) {
-                    const QString msg =
-                        QStringLiteral("Custom unit file %1 does not exist locally; install unit file before enabling.")
-                            .arg(m_paths.tildePath(declaredPath));
-                    appendUnique(plan.warnings, msg);
-                    plan.steps.append(makeManualStep(item, ActionKind::Manual,
-                                                     QStringLiteral("Install custom unit: %1").arg(unit), msg));
-                    finalizePlanStats(plan);
-                    return plan;
+                    if (!isSystem) {
+                        if (const auto payloadStep =
+                                buildPayloadApplyStep(item, action, contextDoc, m_paths, plan.warnings)) {
+                            plan.steps.append(*payloadStep);
+                            plan.steps.append(makeStep(item, action, QStringLiteral("user-daemon-reload"),
+                                                       QStringLiteral("Reload systemd user daemon"),
+                                                       QStringLiteral("Load newly installed custom user unit"),
+                                                       m_paths.systemctlBin,
+                                                       {QStringLiteral("--user"), QStringLiteral("daemon-reload")}));
+                            wroteUserUnit = true;
+                        }
+                    }
+                    if (!wroteUserUnit) {
+                        const QString msg =
+                            QStringLiteral("Custom unit file %1 does not exist locally; install unit file before enabling.")
+                                .arg(m_paths.tildePath(declaredPath));
+                        appendUnique(plan.warnings, msg);
+                        plan.steps.append(makeManualStep(item, ActionKind::Manual,
+                                                         QStringLiteral("Install custom unit: %1").arg(unit), msg));
+                        finalizePlanStats(plan);
+                        return plan;
+                    }
                 }
             }
 
@@ -1874,6 +2226,9 @@ ActionPlan ActionPlanner::planItem(const CustomizationItem &item, ActionKind act
                                            QStringLiteral("Install web app %1").arg(appName),
                                            QStringLiteral("Create Omarchy web app launcher"), m_paths.omarchyBin,
                                            {QStringLiteral("webapp"), QStringLiteral("install"), appName, url, icon}));
+            } else if (const auto payloadStep =
+                           buildPayloadApplyStep(item, action, contextDoc, m_paths, plan.warnings)) {
+                plan.steps.append(*payloadStep);
             } else {
                 plan.steps.append(makeManualStep(
                     item, ActionKind::Manual, QStringLiteral("Recreate launcher: %1").arg(item.name),
@@ -1934,6 +2289,11 @@ ActionPlan ActionPlanner::planItem(const CustomizationItem &item, ActionKind act
     // =========================================================================
     if (cat == QLatin1String("binaries") || item.id.startsWith(QLatin1String("binary:"))) {
         if (action == ActionKind::Install || action == ActionKind::RestoreStock) {
+            if (const auto payloadStep = buildPayloadApplyStep(item, action, contextDoc, m_paths, plan.warnings)) {
+                plan.steps.append(*payloadStep);
+                finalizePlanStats(plan);
+                return plan;
+            }
             const QString hint = !item.source.url.isEmpty()
                                      ? QStringLiteral("# Install from %1").arg(item.source.url)
                                      : (!item.reinstall.commands.isEmpty() ? item.reinstall.commands.constFirst()
@@ -2379,19 +2739,23 @@ ActionPlan ActionPlanner::combineAndOptimize(const QList<ActionPlan> &plans, boo
         }
 
         // Deduplicate identical non-package steps (e.g., two plugins both adding `omarchy bar defaults`
-        // or two Hyprland configs both adding `hyprctl reload`).
-        const QString sig =
-            QStringLiteral("%1|%2|%3|%4")
-                .arg(s.manual ? QStringLiteral("M") : QStringLiteral("A"), actionKindToString(s.action), s.program,
-                     s.arguments.join(QChar(0x1f)));
+        // or two Hyprland configs both adding `hyprctl reload`), while preserving distinct payload writes.
+        auto stepSignature = [](const ActionStep &st) -> QString {
+            QStringList payloadTargets;
+            payloadTargets.reserve(st.payloadWrites.size());
+            for (const PayloadWriteOp &op : st.payloadWrites)
+                payloadTargets.append(op.targetPath);
+            return QStringLiteral("%1|%2|%3|%4|%5|%6")
+                .arg(st.manual ? QStringLiteral("M") : QStringLiteral("A"), actionKindToString(st.action), st.program,
+                     st.arguments.join(QChar(0x1f)), st.payloadWrites.isEmpty() ? QString() : st.id,
+                     payloadTargets.join(QChar(0x1f)));
+        };
+
+        const QString sig = stepSignature(s);
         if (!s.manual && seenStepSigs.contains(sig)) {
             // Merge affectedItemIds into the kept step.
             for (ActionStep &kept : unbatched) {
-                const QString keptSig = QStringLiteral("%1|%2|%3|%4")
-                                            .arg(kept.manual ? QStringLiteral("M") : QStringLiteral("A"),
-                                                 actionKindToString(kept.action), kept.program,
-                                                 kept.arguments.join(QChar(0x1f)));
-                if (keptSig == sig) {
+                if (stepSignature(kept) == sig) {
                     for (const QString &aid : s.affectedItemIds)
                         appendUnique(kept.affectedItemIds, aid);
                     for (const QString &bp : s.backupPaths)

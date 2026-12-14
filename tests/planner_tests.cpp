@@ -706,6 +706,200 @@ private slots:
         QCOMPARE(hyprRevert.steps.at(1).program, paths.hyprctlBin);
         QCOMPARE(hyprRevert.steps.at(1).arguments, QStringList{"reload"});
     }
+
+    void phase3SafeUserPayloadApplyFlatpakDropinFontAndRefusal() {
+        QTemporaryDir tmp;
+        auto paths = makeTestPaths(tmp);
+        omakit::ActionPlanner planner(paths);
+        omakit::ScanSnapshot live;
+        omakit::ManifestDocument doc;
+
+        // 1. User config with embedded content -> atomic payload write + hyprctl reload + auto-backup
+        omakit::CustomizationItem cfg;
+        cfg.id = "config:hypr/custom.conf";
+        cfg.category = "configs";
+        cfg.subcategory = "hypr";
+        cfg.name = "hypr: custom.conf";
+        cfg.paths = {"~/.config/hypr/custom.conf"};
+        cfg.configDiff.content = "bind = SUPER, G, exec, ghostty\n";
+        const auto cfgPlan = planner.planItem(cfg, omakit::ActionKind::Install, live, doc);
+        QVERIFY(cfgPlan.automated);
+        QCOMPARE(cfgPlan.steps.size(), 2);
+        QCOMPARE(cfgPlan.steps.at(0).program, QStringLiteral("omakit:write-payload"));
+        QCOMPARE(cfgPlan.steps.at(0).payloadWrites.size(), 1);
+        QCOMPARE(cfgPlan.steps.at(0).payloadWrites.at(0).mode, 0644);
+        QCOMPARE(cfgPlan.steps.at(0).backupPaths.size(), 1);
+        QCOMPARE(cfgPlan.steps.at(1).program, paths.hyprctlBin);
+
+        // 2. User config with stock base + unifiedDiff -> patchBaseFile payload op
+        const QString stockFile = paths.omarchyShareDir + "/config/foot/foot.ini";
+        QVERIFY(writeFile(stockFile, "font=mono\nsize=10\n"));
+        omakit::CustomizationItem patchedCfg;
+        patchedCfg.id = "config:foot/foot.ini";
+        patchedCfg.category = "configs";
+        patchedCfg.subcategory = "foot";
+        patchedCfg.name = "foot: foot.ini";
+        patchedCfg.paths = {"~/.config/foot/foot.ini"};
+        patchedCfg.configDiff.stockPath = stockFile;
+        patchedCfg.configDiff.unifiedDiff = "--- stock\n+++ user\n@@ -1,2 +1,2 @@\n font=mono\n-size=10\n+size=12\n";
+        const auto patchPlan = planner.planItem(patchedCfg, omakit::ActionKind::Install, live, doc);
+        QVERIFY(patchPlan.automated);
+        QCOMPARE(patchPlan.steps.size(), 2);
+        QCOMPARE(patchPlan.steps.at(0).payloadWrites.at(0).patchBaseFile, stockFile);
+        QVERIFY(!patchPlan.steps.at(0).payloadWrites.at(0).unifiedDiff.isEmpty());
+
+        // 3. Hook payload preserves executable mode 0755
+        omakit::CustomizationItem hook;
+        hook.id = "hook:theme-set.d/50-sync";
+        hook.category = "hooks";
+        hook.name = "theme-set.d/50-sync";
+        hook.paths = {"~/.config/omarchy/hooks/theme-set.d/50-sync"};
+        omakit::PayloadFile hpf;
+        hpf.targetPath = "~/.config/omarchy/hooks/theme-set.d/50-sync";
+        hpf.content = "#!/bin/sh\necho hi\n";
+        hpf.mode = 0755;
+        hook.payloadFiles = {hpf};
+        const auto hookPlan = planner.planItem(hook, omakit::ActionKind::Install, live, doc);
+        QVERIFY(hookPlan.automated);
+        QCOMPARE(hookPlan.steps.size(), 1);
+        QCOMPARE(hookPlan.steps.at(0).payloadWrites.at(0).mode, 0755);
+
+        // 4. Payload targeting /etc MUST be strictly refused
+        omakit::CustomizationItem evilCfg;
+        evilCfg.id = "config:evil/etc";
+        evilCfg.category = "configs";
+        evilCfg.name = "evil";
+        omakit::PayloadFile epf;
+        epf.targetPath = "/etc/evil.conf";
+        epf.content = "nope=1\n";
+        evilCfg.payloadFiles = {epf};
+        const auto evilPlan = planner.planItem(evilCfg, omakit::ActionKind::Install, live, doc);
+        QVERIFY(!evilPlan.automated);
+        QVERIFY(!evilPlan.warnings.isEmpty());
+
+        // 5. Flatpak install/uninstall are unprivileged
+        omakit::CustomizationItem fp;
+        fp.id = "flatpak:org.mozilla.firefox";
+        fp.category = "packages";
+        fp.subcategory = "flatpak";
+        fp.name = "Firefox";
+        fp.source.type = "flatpak";
+        fp.source.repo = "flathub";
+        const auto fpInst = planner.planItem(fp, omakit::ActionKind::Install, live, doc);
+        QVERIFY(fpInst.automated);
+        QCOMPARE(fpInst.elevatedStepCount, 0);
+        QCOMPARE(fpInst.steps.at(0).arguments,
+                 (QStringList{"install", "-y", "--noninteractive", "flathub", "org.mozilla.firefox"}));
+        const auto fpRm = planner.planItem(fp, omakit::ActionKind::Uninstall, live, doc);
+        QVERIFY(fpRm.automated);
+        QCOMPARE(fpRm.elevatedStepCount, 0);
+        QCOMPARE(fpRm.steps.at(0).arguments,
+                 (QStringList{"uninstall", "-y", "--noninteractive", "org.mozilla.firefox"}));
+
+        // 6. User systemd drop-in vs system systemd drop-in
+        omakit::CustomizationItem uDrop;
+        uDrop.id = "service-dropin:user/waybar.service.d/override.conf";
+        uDrop.category = "services";
+        uDrop.subcategory = "user-dropin";
+        uDrop.name = "waybar.service.d/override.conf";
+        uDrop.paths = {"~/.config/systemd/user/waybar.service.d/override.conf"};
+        uDrop.configDiff.content = "[Service]\nRestart=always\n";
+        const auto uDropInst = planner.planItem(uDrop, omakit::ActionKind::Install, live, doc);
+        QVERIFY(uDropInst.automated);
+        QCOMPARE(uDropInst.steps.size(), 2);
+        QCOMPARE(uDropInst.steps.at(1).arguments, (QStringList{"--user", "daemon-reload"}));
+
+        omakit::CustomizationItem sDrop;
+        sDrop.id = "service-dropin:system/fprintd.service.d/override.conf";
+        sDrop.category = "services";
+        sDrop.subcategory = "system-dropin";
+        sDrop.source.type = "etc-file";
+        sDrop.paths = {"/etc/systemd/system/fprintd.service.d/override.conf"};
+        QVERIFY(!planner.planItem(sDrop, omakit::ActionKind::Install, live, doc).automated);
+        QVERIFY(!planner.planItem(sDrop, omakit::ActionKind::Uninstall, live, doc).automated);
+
+        // 7. User font install & uninstall invoke fc-cache -f
+        omakit::CustomizationItem font;
+        font.id = "font:my-font";
+        font.category = "fonts";
+        font.subcategory = "user-font";
+        font.name = "MyFont";
+        font.paths = {"~/.local/share/fonts/MyFont"};
+        omakit::PayloadFile fpf;
+        fpf.targetPath = "~/.local/share/fonts/MyFont/MyFont.ttf";
+        fpf.content = "TTFDATA";
+        font.payloadFiles = {fpf};
+        const auto fInst = planner.planItem(font, omakit::ActionKind::Install, live, doc);
+        QVERIFY(fInst.automated);
+        QCOMPARE(fInst.steps.size(), 2);
+        QCOMPARE(fInst.steps.at(1).program, QStringLiteral("/usr/bin/fc-cache"));
+        const auto fRm = planner.planItem(font, omakit::ActionKind::Uninstall, live, doc);
+        QVERIFY(fRm.automated);
+        QCOMPARE(fRm.steps.size(), 2);
+        QCOMPARE(fRm.steps.at(1).program, QStringLiteral("/usr/bin/fc-cache"));
+
+        // 8. Regression: combineAndOptimize & planStack MUST preserve all distinct payload writes
+        // while still deduplicating identical reload steps (e.g., two hypr configs -> 1 hyprctl reload).
+        omakit::CustomizationItem cfgA;
+        cfgA.id = "config:ghostty/config";
+        cfgA.category = "configs";
+        cfgA.subcategory = "ghostty";
+        cfgA.name = "ghostty: config";
+        cfgA.paths = {"~/.config/ghostty/config"};
+        cfgA.configDiff.content = "font-size = 13\n";
+
+        omakit::CustomizationItem cfgB;
+        cfgB.id = "config:hypr/bindings.lua";
+        cfgB.category = "configs";
+        cfgB.subcategory = "hypr";
+        cfgB.name = "hypr: bindings.lua";
+        cfgB.paths = {"~/.config/hypr/bindings.lua"};
+        cfgB.configDiff.content = "bind = SUPER, T, exec, ghostty\n";
+
+        omakit::CustomizationItem cfgC;
+        cfgC.id = "config:hypr/looknfeel.conf";
+        cfgC.category = "configs";
+        cfgC.subcategory = "hypr";
+        cfgC.name = "hypr: looknfeel.conf";
+        cfgC.paths = {"~/.config/hypr/looknfeel.conf"};
+        cfgC.configDiff.content = "general { gaps_in = 4 }\n";
+
+        omakit::ManifestDocument stackDoc;
+        stackDoc.items = {cfgA, cfgB, cfgC};
+        omakit::CompositeStack kit;
+        kit.id = "stack:dev-terminal-kit";
+        kit.name = "Dev Terminal Kit";
+        kit.memberIds = {cfgA.id, cfgB.id, cfgC.id};
+        stackDoc.stacks = {kit};
+
+        const auto stackPlan = planner.planStack(kit, omakit::ActionKind::Install, live, stackDoc);
+        QVERIFY(stackPlan.automated);
+        int payloadSteps = 0;
+        int hyprReloads = 0;
+        QStringList payloadItemIds;
+        for (const auto &st : stackPlan.steps) {
+            if (!st.payloadWrites.isEmpty()) {
+                ++payloadSteps;
+                payloadItemIds.append(st.itemId);
+            }
+            if (st.program == paths.hyprctlBin && st.arguments == QStringList{"reload"})
+                ++hyprReloads;
+        }
+        QCOMPARE(payloadSteps, 3);
+        QVERIFY(payloadItemIds.contains(cfgA.id));
+        QVERIFY(payloadItemIds.contains(cfgB.id));
+        QVERIFY(payloadItemIds.contains(cfgC.id));
+        QCOMPARE(hyprReloads, 1);
+
+        // Duplicate payload plan for the same item still deduplicates cleanly
+        const auto pA = planner.planItem(cfgA, omakit::ActionKind::Install, live, stackDoc);
+        const auto dupCombined = planner.combineAndOptimize({pA, pA});
+        int dupPayloadSteps = 0;
+        for (const auto &st : dupCombined.steps)
+            if (!st.payloadWrites.isEmpty())
+                ++dupPayloadSteps;
+        QCOMPARE(dupPayloadSteps, 1);
+    }
 };
 
 QTEST_MAIN(PlannerTests)

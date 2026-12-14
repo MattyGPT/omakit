@@ -75,7 +75,7 @@ int walkthroughDependencyRank(const omakit::CustomizationItem &it) {
         return it.subcategory == QLatin1String("aur") ? 2 : 1;
     if (it.category == QLatin1String("languages"))
         return 3;
-    if (it.category == QLatin1String("themes"))
+    if (it.category == QLatin1String("themes") || it.category == QLatin1String("fonts"))
         return 4;
     if (it.category == QLatin1String("plugins"))
         return 5;
@@ -197,19 +197,13 @@ Backend::Backend(const omakit::SystemPaths &paths, FilePicker *picker, bool auto
                 setNoticeBanner(tr("Saved manifest to %1").arg(m_paths.tildePath(path)));
             else
                 setErrorBanner(res.error);
+        } else if (kind == PendingExport::ManifestJsonWithOptions) {
+            exportManifestWithOptions(path, m_pendingExportOpts.includePersonal,
+                                      m_pendingExportOpts.includeMachineSpecific, m_pendingExportOpts.embedPayloads);
+        } else if (kind == PendingExport::BundleArchive) {
+            exportBundle(path, m_pendingExportOpts.includePersonal, m_pendingExportOpts.includeMachineSpecific);
         } else if (kind == PendingExport::ManualChecklist) {
-            QList<omakit::CustomizationItem> manualItems;
-            for (const auto &it : m_activeDoc.items) {
-                if (it.liveStatus == omakit::LiveStatus::ManualOnly || !it.reinstall.supported)
-                    manualItems.append(it);
-            }
-            const QString md = omakit::ManifestStore::renderManualChecklistMarkdown(
-                m_activeDoc, manualItems.isEmpty() ? m_activeDoc.items : manualItems, m_activeDoc.stacks);
-            const auto res = omakit::ManifestStore::saveTextAtomically(md, path);
-            if (res.ok)
-                setNoticeBanner(tr("Saved checklist to %1").arg(m_paths.tildePath(path)));
-            else
-                setErrorBanner(res.error);
+            exportManualChecklist(path);
         }
     });
     connect(m_picker, &FilePicker::failed, this, [this](const QString &error) {
@@ -238,7 +232,16 @@ Backend::Backend(const omakit::SystemPaths &paths, FilePicker *picker, bool auto
         QTimer::singleShot(0, this, &Backend::refreshLiveScan);
 }
 
-Backend::~Backend() = default;
+Backend::~Backend() {
+    cleanupExtractedBundle();
+}
+
+void Backend::cleanupExtractedBundle() {
+    if (!m_extractedBundleDir.isEmpty()) {
+        QDir(m_extractedBundleDir).removeRecursively();
+        m_extractedBundleDir.clear();
+    }
+}
 
 QString Backend::sourceHost() const {
     if (!m_activeDoc.machine.hostname.isEmpty())
@@ -770,19 +773,27 @@ void Backend::walkthroughJumpTo(int index) {
 
 void Backend::openManifestDialog() {
     const QString initial = QFileInfo(m_paths.defaultReportManifest).absolutePath();
-    m_picker->openFile(tr("Open Omarchy Manifest"), tr("Omarchy Manifest (*.json)"), {QStringLiteral("*.json")},
+    m_picker->openFile(tr("Open Omarchy Manifest"), tr("Omarchy Manifest (*.json)"),
+                       {QStringLiteral("*.json"), QStringLiteral("*.tar.zst")},
                        QFileInfo::exists(initial) ? initial : m_paths.homeDir);
 }
 
 bool Backend::openManifestFile(const QString &path) {
-    const auto res = omakit::ManifestStore::loadFromFile(path);
+    QString extractedDir;
+    const auto res = omakit::BundleManager::loadManifestOrBundle(path, &extractedDir);
     if (!res.ok) {
+        if (!extractedDir.isEmpty())
+            QDir(extractedDir).removeRecursively();
         setErrorBanner(res.error);
         return false;
     }
+    cleanupExtractedBundle();
+    m_extractedBundleDir = extractedDir;
     m_importedDoc = res.document;
     m_importedManifestPath = path;
     m_importedMode = true;
+    m_isBundleMode = !m_extractedBundleDir.isEmpty();
+    m_manifestDirty = false;
     m_hasData = true;
     // Per UX spec #4: imported manifests default to Portable only so personal
     // and machine-specific items are opt-in on a second machine.
@@ -803,7 +814,10 @@ bool Backend::openManifestFile(const QString &path) {
 void Backend::returnToLocalAudit() {
     if (!m_importedMode)
         return;
+    cleanupExtractedBundle();
     m_importedMode = false;
+    m_isBundleMode = false;
+    m_manifestDirty = false;
     m_importedManifestPath.clear();
     m_showPortable = true;
     m_showPersonal = true;
@@ -823,6 +837,185 @@ void Backend::exportManifestDialog() {
     m_pendingExport = PendingExport::ManifestJson;
     m_picker->saveFile(tr("Export Omarchy Manifest"), QStringLiteral("omarchy-customization-manifest.json"),
                        tr("Omarchy Manifest (*.json)"), {QStringLiteral("*.json")}, m_paths.homeDir);
+}
+
+void Backend::exportManifestWithOptionsDialog(bool includePersonal, bool includeMachineSpecific, bool embedPayloads) {
+    m_pendingExport = PendingExport::ManifestJsonWithOptions;
+    m_pendingExportOpts.includePersonal = includePersonal;
+    m_pendingExportOpts.includeMachineSpecific = includeMachineSpecific;
+    m_pendingExportOpts.embedPayloads = embedPayloads;
+    m_picker->saveFile(tr("Export Omarchy Manifest"), QStringLiteral("omarchy-customization-manifest.json"),
+                       tr("Omarchy Manifest (*.json)"), {QStringLiteral("*.json")}, m_paths.homeDir);
+}
+
+void Backend::exportBundleDialog(bool includePersonal, bool includeMachineSpecific) {
+    m_pendingExport = PendingExport::BundleArchive;
+    m_pendingExportOpts.includePersonal = includePersonal;
+    m_pendingExportOpts.includeMachineSpecific = includeMachineSpecific;
+    m_pendingExportOpts.embedPayloads = false;
+    m_picker->saveFile(tr("Export Omarchy Manifest"), QStringLiteral("omarchy-bundle.omakit-bundle.tar.zst"),
+                       QStringLiteral("Omakit Portable Bundle (*.tar.zst)"), {QStringLiteral("*.tar.zst")},
+                       m_paths.homeDir);
+}
+
+QVariantMap Backend::exportReadinessSummary(bool includePersonal, bool includeMachineSpecific,
+                                            bool embedPayloads) const {
+    omakit::BundleManager::ExportOptions opts;
+    opts.includePersonal = includePersonal;
+    opts.includeMachineSpecific = includeMachineSpecific;
+    opts.embedPayloads = embedPayloads;
+    const auto r = omakit::BundleManager::computeExportReadiness(m_activeDoc, m_paths, opts);
+    return {
+        {"totalExported", r.totalExported},
+        {"autoRecreatableCount", r.autoRecreatableCount},
+        {"portableCount", r.portableCount},
+        {"personalCount", r.personalCount},
+        {"machineSpecificCount", r.machineSpecificCount},
+        {"manualOnlyCount", r.manualOnlyCount},
+        {"payloadItemCount", r.payloadItemCount},
+        {"redactedSecretCount", r.redactedSecretCount},
+        {"estimatedJsonBytes", r.estimatedJsonBytes},
+        {"estimatedBundleBytes", r.estimatedBundleBytes},
+        {"warnings", r.warnings},
+    };
+}
+
+bool Backend::exportManifestWithOptions(const QString &path, bool includePersonal, bool includeMachineSpecific,
+                                        bool embedPayloads) {
+    if (path.isEmpty())
+        return false;
+    omakit::BundleManager::ExportOptions opts;
+    opts.includePersonal = includePersonal;
+    opts.includeMachineSpecific = includeMachineSpecific;
+    opts.embedPayloads = embedPayloads;
+    const omakit::ManifestDocument prepared = omakit::BundleManager::prepareExportDocument(m_activeDoc, m_paths, opts);
+    const auto res = omakit::ManifestStore::saveToFile(prepared, path);
+    if (res.ok) {
+        setNoticeBanner(tr("Saved manifest to %1").arg(m_paths.tildePath(path)));
+        return true;
+    }
+    setErrorBanner(res.error);
+    return false;
+}
+
+bool Backend::exportBundle(const QString &path, bool includePersonal, bool includeMachineSpecific) {
+    if (path.isEmpty())
+        return false;
+    omakit::BundleManager::ExportOptions opts;
+    opts.includePersonal = includePersonal;
+    opts.includeMachineSpecific = includeMachineSpecific;
+    opts.embedPayloads = false;
+    const auto res = omakit::BundleManager::exportBundle(m_activeDoc, path, m_paths, opts);
+    if (res.ok) {
+        setNoticeBanner(QStringLiteral("Saved portable bundle to %1 (%2 item(s), %3 payload file(s))")
+                            .arg(m_paths.tildePath(path))
+                            .arg(res.itemCount)
+                            .arg(res.payloadFileCount));
+        return true;
+    }
+    setErrorBanner(res.error);
+    return false;
+}
+
+bool Backend::absorbItemToManifest(const QString &itemId) {
+    if (!m_importedMode) {
+        setErrorBanner(QStringLiteral("Open an imported manifest or bundle before updating it from this machine."));
+        return false;
+    }
+    QString err;
+    if (!omakit::BundleManager::absorbItemFromLive(m_importedDoc, itemId, m_liveSnapshot, m_paths, &err)) {
+        setErrorBanner(err);
+        return false;
+    }
+    m_manifestDirty = true;
+    rebuildActiveView();
+    setNoticeBanner(QStringLiteral("Updated '%1' in open manifest from this machine (unsaved).").arg(itemId));
+    return true;
+}
+
+int Backend::absorbAllDriftedToManifest() {
+    if (!m_importedMode) {
+        setErrorBanner(QStringLiteral("Open an imported manifest or bundle before updating it from this machine."));
+        return 0;
+    }
+    const auto res = omakit::BundleManager::absorbAllDriftedFromLive(m_importedDoc, m_liveSnapshot, m_paths);
+    if (!res.error.isEmpty()) {
+        setErrorBanner(res.error);
+        return 0;
+    }
+    if (res.absorbedCount > 0) {
+        m_manifestDirty = true;
+        rebuildActiveView();
+        setNoticeBanner(QStringLiteral("Updated %1 drifted item(s) in open manifest from this machine (unsaved).")
+                            .arg(res.absorbedCount));
+    } else {
+        setNoticeBanner(QStringLiteral("Open manifest already matches this machine for all comparable items."));
+    }
+    return res.absorbedCount;
+}
+
+bool Backend::saveOpenManifest(const QString &targetPath) {
+    if (!m_importedMode) {
+        setErrorBanner(QStringLiteral("No open manifest to save."));
+        return false;
+    }
+    const QString savePath = targetPath.isEmpty() ? m_importedManifestPath : targetPath;
+    if (savePath.isEmpty()) {
+        setErrorBanner(QStringLiteral("No target path specified for saving manifest."));
+        return false;
+    }
+
+    if (omakit::BundleManager::isBundlePath(savePath)) {
+        omakit::BundleManager::ExportOptions allOpts;
+        allOpts.includePersonal = true;
+        allOpts.includeMachineSpecific = true;
+        allOpts.embedPayloads = false;
+        const auto res = omakit::BundleManager::exportBundle(m_importedDoc, savePath, m_paths, allOpts);
+        if (!res.ok) {
+            setErrorBanner(res.error);
+            return false;
+        }
+    } else {
+        const auto res = omakit::ManifestStore::saveToFile(m_importedDoc, savePath);
+        if (!res.ok) {
+            setErrorBanner(res.error);
+            return false;
+        }
+    }
+
+    m_manifestDirty = false;
+    m_importedManifestPath = savePath;
+    emit stateChanged();
+    setNoticeBanner(tr("Saved manifest to %1").arg(m_paths.tildePath(savePath)));
+    return true;
+}
+
+QString Backend::manualChecklistMarkdown() const {
+    QList<omakit::CustomizationItem> manualItems;
+    for (const auto &it : m_activeDoc.items) {
+        if (it.ignored)
+            continue;
+        if (it.liveStatus == omakit::LiveStatus::ManualOnly
+            || ((it.liveStatus == omakit::LiveStatus::NotInstalled || it.liveStatus == omakit::LiveStatus::Differs)
+                && !it.reinstall.supported)) {
+            manualItems.append(it);
+        }
+    }
+    return omakit::ManifestStore::renderManualChecklistMarkdown(
+        m_activeDoc, manualItems.isEmpty() ? m_activeDoc.items : manualItems, m_activeDoc.stacks);
+}
+
+bool Backend::exportManualChecklist(const QString &path) {
+    if (path.isEmpty())
+        return false;
+    const QString md = manualChecklistMarkdown();
+    const auto res = omakit::ManifestStore::saveTextAtomically(md, path);
+    if (res.ok) {
+        setNoticeBanner(tr("Saved checklist to %1").arg(m_paths.tildePath(path)));
+        return true;
+    }
+    setErrorBanner(res.error);
+    return false;
 }
 
 void Backend::exportManualChecklistDialog() {
@@ -1220,6 +1413,11 @@ void Backend::rebuildCountsAndCategories() {
     int changedThisMonth = 0;
     int unrecorded = 0;
     int highRisk = 0;
+    int totalPortable = 0;
+    int matchedPortable = 0;
+    int missingPortable = 0;
+    int differsPortable = 0;
+    int manualRemaining = 0;
     QDateTime mostRecentDt;
     QString mostRecentName;
     const QDateTime nowUtc = QDateTime::currentDateTimeUtc();
@@ -1244,6 +1442,24 @@ void Backend::rebuildCountsAndCategories() {
             ++m_ignoredCount;
         if (omakit::hasHighRiskWarning(it))
             ++highRisk;
+
+        if (!it.ignored && it.portability == omakit::Portability::Portable) {
+            ++totalPortable;
+            const bool isMatched =
+                (it.liveStatus == omakit::LiveStatus::Installed)
+                || (it.category == QLatin1String("packages") && it.subcategory == QLatin1String("removed-stock")
+                    && it.liveStatus == omakit::LiveStatus::RemovedFromStock);
+            if (isMatched) {
+                ++matchedPortable;
+            } else {
+                if (it.liveStatus == omakit::LiveStatus::NotInstalled)
+                    ++missingPortable;
+                else if (it.liveStatus == omakit::LiveStatus::Differs)
+                    ++differsPortable;
+                if (it.liveStatus == omakit::LiveStatus::ManualOnly || !it.reinstall.supported)
+                    ++manualRemaining;
+            }
+        }
 
         const QDateTime &ts = m_importedMode && !it.machineModifiedAt.isValid() ? it.manifestUpdatedAt
                                                                                 : it.machineModifiedAt;
@@ -1276,6 +1492,18 @@ void Backend::rebuildCountsAndCategories() {
         m_categoryOptions.append(QVariantMap{{"id", cat}, {"count", c}});
         byCategoryMap.insert(cat, c);
     }
+
+    const int remainingPortable = std::max(0, totalPortable - matchedPortable);
+    const int percentComplete = totalPortable > 0 ? qRound((matchedPortable * 100.0) / totalPortable) : 100;
+    m_paritySummary = {
+        {"totalPortable", totalPortable},
+        {"matchedPortable", matchedPortable},
+        {"remainingPortable", remainingPortable},
+        {"missingPortable", missingPortable},
+        {"differsPortable", differsPortable},
+        {"manualRemaining", manualRemaining},
+        {"percentComplete", percentComplete},
+    };
 
     m_overviewSummary = {
         {"totalCount", m_activeDoc.items.size()},
@@ -1780,6 +2008,8 @@ QVariantMap Backend::buildItemDetailMap(const omakit::CustomizationItem &item) c
         {"lastAppliedAction", item.lastAppliedAction},
         {"lastBackupId", item.lastBackupId},
         {"itemBackups", backupsForItem(item.id)},
+        {"hasPayload", !item.payloadFiles.isEmpty() || !item.configDiff.content.isEmpty()},
+        {"payloadFileCount", item.payloadFiles.size()},
         {"stackIds", item.stackIds},
         {"members", QVariantList{}},
         {"queued", queued},
@@ -1806,6 +2036,7 @@ QVariantMap Backend::buildStackDetailMap(const omakit::CompositeStack &stack) co
                 {"name", it->name},
                 {"category", it->category},
                 {"liveStatus", omakit::liveStatusToString(it->liveStatus)},
+                {"plainSummary", it->plainSummary},
                 {"portability", omakit::portabilityToString(it->portability)},
             });
         }
@@ -1891,6 +2122,7 @@ QVariantMap Backend::buildStackDetailMap(const omakit::CompositeStack &stack) co
         {"backupPaths", uninstallPlan.backupPaths},
         {"paths", pathEntries},
         {"members", members},
+        {"stackComponents", members},
         {"queued", m_queue.containsTargetId(stack.id)},
         {"queuedAction", m_queue.queuedActionForTarget(stack.id)},
     };

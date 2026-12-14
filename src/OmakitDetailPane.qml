@@ -409,6 +409,29 @@ Item {
                         color: parent.sc
                     }
                 }
+
+                // Payload ready badge (when item carries embedded/bundle files for safe apply)
+                Rectangle {
+                    objectName: "detailPayloadBadge"
+                    visible: !root.isStack && Boolean(root.detail.hasPayload)
+                    implicitWidth: payLbl.implicitWidth + 14
+                    implicitHeight: 24
+                    radius: ui.pillRadius
+                    color: ui.alpha(ui.cyanColor, ui.pillAlpha)
+                    border.width: 1
+                    border.color: ui.alpha(ui.cyanColor, 0.4)
+
+                    Label {
+                        id: payLbl
+                        anchors.centerIn: parent
+                        text: Number(root.detail.payloadFileCount || 0) > 0
+                              ? qsTr("Payload ready (%Ln files)", "", Number(root.detail.payloadFileCount || 0))
+                              : qsTr("Payload ready")
+                        font.pixelSize: ui.fontCaption
+                        font.weight: Font.Medium
+                        color: ui.cyanColor
+                    }
+                }
             }
 
             // 2. Hero Title & Description
@@ -502,6 +525,19 @@ Item {
                         else
                             backend.queueAction(String(root.detail.id), root.isStack, root.primaryAction)
                     }
+                }
+
+                // Bi-directional Pull to Manifest button when local machine diverges from open manifest
+                OmakitButton {
+                    objectName: "pullToManifestBtn"
+                    visible: backend.importedMode
+                             && !root.isStack
+                             && root.detail.liveStatus === "differs"
+                    text: qsTr("Pull to Manifest")
+                    onClicked: backend.absorbItemToManifest(String(root.detail.id))
+                    ToolTip.visible: hovered
+                    ToolTip.delay: 400
+                    ToolTip.text: qsTr("Absorb this machine's current state back into the open manifest")
                 }
 
                 // Secondary Uninstall button when imported mode has install as primary but item is installed/differs

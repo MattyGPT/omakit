@@ -265,6 +265,7 @@ struct SystemPaths {
     QString pkexecBin = QStringLiteral("/usr/bin/pkexec");
     QString gitBin = QStringLiteral("/usr/bin/git");
     QString miseBin = QStringLiteral("mise");
+    QString flatpakBin = QStringLiteral("flatpak");
     QString hyprctlBin = QStringLiteral("/usr/bin/hyprctl");
     QString xdgSettingsBin = QStringLiteral("/usr/bin/xdg-settings");
     QString selfBinaryPath;
@@ -304,6 +305,7 @@ struct SystemPaths {
     QString scanIndexPath() const { return resolvedStateDir() + QStringLiteral("/scan-index.json"); }
     QString preferencesPath() const { return resolvedStateDir() + QStringLiteral("/preferences.ini"); }
     QString overridesPath() const { return resolvedConfigDir() + QStringLiteral("/overrides.json"); }
+    QString rulesPath() const { return resolvedConfigDir() + QStringLiteral("/rules.json"); }
 
     QString expandHome(const QString &path) const {
         if (path == QLatin1String("~"))
@@ -366,6 +368,23 @@ struct CheckSpec {
     QString expected;
 };
 
+struct PayloadFile {
+    QString targetPath;    // e.g. "~/.config/hypr/bindings.lua"
+    QString content;       // secret-redacted text content (embedded JSON mode)
+    QString bundleRelPath; // relative path inside extracted bundle payloads/ dir
+    int mode = 0644;       // POSIX permission bits (e.g. 0755 for hooks/scripts)
+    bool isBinary = false;
+};
+
+struct PayloadWriteOp {
+    QString targetPath;    // expanded absolute destination path (MUST be inside $HOME)
+    QString sourceFile;    // optional absolute source file inside extracted bundle
+    QString content;       // optional inline text content
+    QString patchBaseFile; // optional stock file to patch in-memory
+    QString unifiedDiff;   // optional unified diff applied to patchBaseFile
+    int mode = 0644;
+};
+
 struct ConfigDiffInfo {
     QString stockPath;
     QString unifiedDiff;
@@ -402,6 +421,7 @@ struct CustomizationItem {
     QStringList localModifications;
     QStringList stackIds;
     ConfigDiffInfo configDiff;
+    QList<PayloadFile> payloadFiles;
     QVariantMap details;
 
     // 0-based order in source manifest or scan output (for ManifestOrder sort).
@@ -484,6 +504,7 @@ struct ManifestDocument {
     QString generatedAt;
     QString semanticHash;
     QString sourcePath;
+    QString bundleRootDir; // Non-empty when loaded from an extracted .omakit-bundle.tar.zst
     MachineMeta machine;
     QList<CompositeStack> stacks;
     QList<CustomizationItem> items;
@@ -509,6 +530,7 @@ struct ScanSnapshot {
     QSet<QString> enabledUserUnits;
     QSet<QString> enabledSystemUnits;
     QHash<QString, QString> miseTools; // tool -> requested/installed version
+    QHash<QString, QString> installedFlatpaks; // appId -> version
     QString omarchyChannel;
     QHash<QString, CustomizationItem> liveItemsById;
 
@@ -542,6 +564,8 @@ struct ActionStep {
     QString commandPreview;
     QString terminalFallbackCommand;
     QStringList affectedItemIds;
+    // Built-in atomic user-space file writes executed directly by ExecutionQueue (no shell).
+    QList<PayloadWriteOp> payloadWrites;
 };
 
 struct ActionPlan {

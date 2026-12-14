@@ -181,6 +181,7 @@ QString defaultSectionGroupLabel(const QString &groupKey) {
     if (groupKey == QLatin1String("defaults")) return QStringLiteral("Defaults");
     if (groupKey == QLatin1String("plugins")) return QStringLiteral("Plugins");
     if (groupKey == QLatin1String("themes")) return QStringLiteral("Themes");
+    if (groupKey == QLatin1String("fonts")) return QStringLiteral("Fonts");
     if (groupKey == QLatin1String("hooks")) return QStringLiteral("Hooks");
     if (groupKey == QLatin1String("services")) return QStringLiteral("Services");
     if (groupKey == QLatin1String("webapps")) return QStringLiteral("Web Apps");

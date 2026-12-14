@@ -1,10 +1,17 @@
 #include "executionqueue.h"
 
+#include "actionplanner.h"
+#include "diffutil.h"
+
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
 #include <QProcessEnvironment>
 #include <QRegularExpression>
+#include <QSaveFile>
 #include <QTimer>
+
+#include <sys/stat.h>
 
 namespace omakit {
 namespace {
@@ -367,7 +374,8 @@ void ExecutionQueue::enqueueStep(const ActionStep &step) {
             continue;
         if (existing.step.action == step.action && existing.step.manual == step.manual
             && existing.step.program == step.program && existing.step.arguments == step.arguments
-            && existing.step.itemId == step.itemId) {
+            && existing.step.itemId == step.itemId
+            && (step.payloadWrites.isEmpty() || existing.step.id == step.id)) {
             return;
         }
     }
@@ -633,14 +641,14 @@ void ExecutionQueue::beginStepExecution(int index) {
         return;
     }
 
-    if (job.step.program.isEmpty()) {
+    if (job.step.program.isEmpty() && job.step.payloadWrites.isEmpty()) {
         const QString err = QStringLiteral("No executable configured for step");
         appendLog(index, err + QLatin1Char('\n'));
         finishActiveJob(JobStatus::Failed, -1, err);
         return;
     }
 
-    // Snapshot target paths automatically before destructive local steps.
+    // Snapshot target paths automatically before destructive local steps or payload writes.
     if (!job.step.backupPaths.isEmpty()) {
         const auto backupRes = m_backupManager.createBackup(job.step.itemId, job.step.label, job.step.backupPaths);
         if (!backupRes.ok) {
@@ -653,9 +661,108 @@ void ExecutionQueue::beginStepExecution(int index) {
         if (!backupRes.record.storedRelativePaths.isEmpty()) {
             job.backupId = backupRes.record.backupId;
             job.backupDir = backupRes.record.backupDir;
-            emit dataChanged(modelIdx, modelIdx, {BackupDirRole});
+            emit dataChanged(modelIdx, modelIdx, {BackupDirRole, BackupIdRole});
             appendLog(index, QStringLiteral("[Backup] Snapshot saved to %1\n").arg(job.backupDir));
         }
+    }
+
+    // Built-in atomic user-space payload writer (no shell invocation, strictly $HOME-only).
+    if (!job.step.payloadWrites.isEmpty()) {
+        const QString homeClean = QDir::cleanPath(m_paths.homeDir);
+        const QString homeCanon = QFileInfo(homeClean).canonicalFilePath();
+        const QString effectiveHome = homeCanon.isEmpty() ? homeClean : homeCanon;
+
+        QString writeErr;
+        for (const PayloadWriteOp &op : job.step.payloadWrites) {
+            const QString cleanTarget = QDir::cleanPath(m_paths.expandHome(op.targetPath));
+            if (cleanTarget.isEmpty() || cleanTarget == homeClean
+                || !cleanTarget.startsWith(homeClean + QLatin1Char('/'))
+                || ActionPlanner::isProtectedSystemPath(cleanTarget, m_paths)) {
+                writeErr = QStringLiteral("Blocked unsafe target path outside $HOME: %1").arg(op.targetPath);
+                break;
+            }
+
+            // Refuse writing through a symlink target that points outside $HOME.
+            const QFileInfo targetInfo(cleanTarget);
+            if (targetInfo.isSymLink()) {
+                const QString symTarget = QFileInfo(targetInfo.symLinkTarget()).canonicalFilePath();
+                if (!symTarget.isEmpty() && !symTarget.startsWith(effectiveHome + QLatin1Char('/'))) {
+                    writeErr = QStringLiteral("Blocked symlink target escaping $HOME: %1").arg(cleanTarget);
+                    break;
+                }
+            }
+
+            QByteArray data;
+            if (!op.sourceFile.isEmpty()) {
+                QFile src(op.sourceFile);
+                if (!src.open(QIODevice::ReadOnly)) {
+                    writeErr = QStringLiteral("Could not read payload source '%1': %2")
+                                   .arg(op.sourceFile, src.errorString());
+                    break;
+                }
+                data = src.readAll();
+            } else if (!op.patchBaseFile.isEmpty() && !op.unifiedDiff.isEmpty()) {
+                QFile baseFile(op.patchBaseFile);
+                if (!baseFile.open(QIODevice::ReadOnly)) {
+                    writeErr = QStringLiteral("Could not read stock base '%1': %2")
+                                   .arg(op.patchBaseFile, baseFile.errorString());
+                    break;
+                }
+                bool patchOk = false;
+                const QString patched =
+                    applyUnifiedPatchInMemory(QString::fromUtf8(baseFile.readAll()), op.unifiedDiff, &patchOk);
+                if (!patchOk) {
+                    writeErr = QStringLiteral("Failed to reconstruct patched config for %1 from stock base %2")
+                                   .arg(m_paths.tildePath(cleanTarget), op.patchBaseFile);
+                    break;
+                }
+                data = patched.toUtf8();
+            } else {
+                data = op.content.toUtf8();
+            }
+
+            const QString parentDir = QFileInfo(cleanTarget).absolutePath();
+            if (!QDir().mkpath(parentDir)) {
+                writeErr = QStringLiteral("Could not create parent directory: %1").arg(parentDir);
+                break;
+            }
+            const QString parentCanon = QFileInfo(parentDir).canonicalFilePath();
+            if (parentCanon.isEmpty()
+                || (parentCanon != effectiveHome && !parentCanon.startsWith(effectiveHome + QLatin1Char('/')))) {
+                writeErr = QStringLiteral("Blocked parent directory symlink escaping $HOME: %1").arg(parentDir);
+                break;
+            }
+
+            QSaveFile out(cleanTarget);
+            out.setDirectWriteFallback(false);
+            if (!out.open(QIODevice::WriteOnly) || out.write(data) != data.size() || !out.commit()) {
+                writeErr = QStringLiteral("Failed to atomically write '%1': %2")
+                               .arg(m_paths.tildePath(cleanTarget), out.errorString());
+                break;
+            }
+
+            const mode_t mode = static_cast<mode_t>((op.mode > 0 ? op.mode : 0644) & 07777);
+            ::chmod(QFile::encodeName(cleanTarget).constData(), mode);
+            appendLog(index, QStringLiteral("[Write] %1 (%2 bytes, mode 0%3)\n")
+                                 .arg(m_paths.tildePath(cleanTarget))
+                                 .arg(data.size())
+                                 .arg(static_cast<int>(mode), 0, 8));
+        }
+
+        const QString jobId = job.jobId;
+        if (!writeErr.isEmpty()) {
+            appendLog(index, QStringLiteral("[Error] %1\n").arg(writeErr));
+            QTimer::singleShot(0, this, [this, jobId, writeErr] {
+                if (m_activeIndex >= 0 && m_activeIndex < m_jobs.size() && m_jobs.at(m_activeIndex).jobId == jobId)
+                    finishActiveJob(JobStatus::Failed, 1, writeErr);
+            });
+        } else {
+            QTimer::singleShot(0, this, [this, jobId] {
+                if (m_activeIndex >= 0 && m_activeIndex < m_jobs.size() && m_jobs.at(m_activeIndex).jobId == jobId)
+                    finishActiveJob(JobStatus::Succeeded, 0);
+            });
+        }
+        return;
     }
 
     // Immediately before any pkexec call, set the native Omarchy polkit prompt reason.
