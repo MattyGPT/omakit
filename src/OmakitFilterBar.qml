@@ -8,6 +8,19 @@ Item {
 
     required property var ui
     readonly property bool searchFocused: searchField.activeFocus
+    readonly property bool popupOpen: categoryCombo.popup.visible || sortCombo.popup.visible
+
+    readonly property var sortModes: [
+        "machine_modified",
+        "machine_added",
+        "manifest_updated",
+        "manifest_order",
+        "status",
+        "category",
+        "name",
+        "risk",
+        "source"
+    ]
 
     signal searchSubmitted()
     signal searchCancelled()
@@ -18,8 +31,20 @@ Item {
     }
 
     function openCategoryPopup() {
-        if (!backend.stacksScope)
+        if (!backend.stacksScope) {
+            sortCombo.popup.close()
             categoryCombo.popup.open()
+        }
+    }
+
+    function openSortPopup() {
+        categoryCombo.popup.close()
+        sortCombo.popup.open()
+    }
+
+    function closePopups() {
+        categoryCombo.popup.close()
+        sortCombo.popup.close()
     }
 
     implicitHeight: filterColumn.implicitHeight + 20
@@ -295,104 +320,311 @@ Item {
             }
         }
 
-        // Row 4: Category dropdown (Items scope only, OmaControl hairline chrome).
-        ComboBox {
-            id: categoryCombo
-            objectName: "categoryCombo"
-            visible: !backend.stacksScope
+        // Row 4: Split Category (Items scope) + Sort / Grouping + Direction toggle (single 30px row).
+        RowLayout {
             Layout.fillWidth: true
-            implicitHeight: 30
-            topInset: 0
-            bottomInset: 0
-            leftInset: 0
-            rightInset: 0
-            font.family: ui.uiFont
-            font.pixelSize: ui.fontCaption
-            Material.roundedScale: theme.radius
-            focusPolicy: Qt.NoFocus
-            model: backend.categoryOptions
-            background: Rectangle {
-                radius: ui.pillRadius
-                color: categoryCombo.hovered ? ui.subtleFill : ui.controlFill
-                border.width: 1
-                border.color: categoryCombo.popup.visible ? theme.accent : ui.controlBorder
-            }
-            contentItem: Label {
-                leftPadding: 10
-                rightPadding: 28
-                text: categoryCombo.displayText
-                font: categoryCombo.font
-                color: theme.foreground
-                verticalAlignment: Text.AlignVCenter
-                elide: Text.ElideRight
-            }
-            popup: Popup {
-                y: categoryCombo.height + 2
-                width: categoryCombo.width
-                implicitHeight: Math.min(300, contentItem.implicitHeight + 8)
-                padding: 4
+            spacing: 6
+
+            ComboBox {
+                id: categoryCombo
+                objectName: "categoryCombo"
+                visible: !backend.stacksScope
+                Layout.fillWidth: true
+                Layout.preferredWidth: 42
+                implicitHeight: 30
+                topInset: 0
+                bottomInset: 0
+                leftInset: 0
+                rightInset: 0
+                font.family: ui.uiFont
+                font.pixelSize: ui.fontCaption
+                Material.roundedScale: theme.radius
+                focusPolicy: Qt.NoFocus
+                model: backend.categoryOptions
+                ToolTip.visible: hovered && !popup.visible
+                ToolTip.delay: 450
+                ToolTip.text: qsTr("Filter by category (C)")
                 background: Rectangle {
-                    color: theme.background
+                    radius: ui.pillRadius
+                    color: categoryCombo.hovered ? ui.subtleFill : ui.controlFill
                     border.width: 1
-                    border.color: ui.controlBorder
-                    radius: ui.pillRadius
+                    border.color: categoryCombo.popup.visible ? theme.accent : ui.controlBorder
                 }
-                contentItem: ListView {
-                    clip: true
-                    implicitHeight: contentHeight
-                    model: categoryCombo.popup.visible ? categoryCombo.delegateModel : null
-                    currentIndex: categoryCombo.highlightedIndex
-                    ScrollIndicator.vertical: ScrollIndicator {}
+                contentItem: Label {
+                    leftPadding: 7
+                    rightPadding: 20
+                    text: categoryCombo.displayText
+                    font: categoryCombo.font
+                    color: theme.foreground
+                    verticalAlignment: Text.AlignVCenter
+                    elide: Text.ElideRight
+                }
+                popup: Popup {
+                    y: categoryCombo.height + 2
+                    width: Math.max(categoryCombo.width, 210)
+                    implicitHeight: Math.min(300, contentItem.implicitHeight + 8)
+                    padding: 4
+                    background: Rectangle {
+                        color: theme.background
+                        border.width: 1
+                        border.color: ui.controlBorder
+                        radius: ui.pillRadius
+                    }
+                    contentItem: ListView {
+                        clip: true
+                        implicitHeight: contentHeight
+                        model: categoryCombo.popup.visible ? categoryCombo.delegateModel : null
+                        currentIndex: categoryCombo.highlightedIndex
+                        ScrollIndicator.vertical: ScrollIndicator {}
+                    }
+                }
+                currentIndex: {
+                    const opts = backend.categoryOptions
+                    for (let i = 0; i < opts.length; ++i) {
+                        if (opts[i].id === backend.categoryFilter)
+                            return i
+                    }
+                    return 0
+                }
+                displayText: {
+                    const opts = backend.categoryOptions
+                    if (currentIndex >= 0 && currentIndex < opts.length) {
+                        const opt = opts[currentIndex]
+                        const lbl = opt.id === "" ? qsTr("All") : ui.categoryLabel(opt.id)
+                        return qsTr("%1 (%2)").arg(lbl).arg(ui.formatNumber(opt.count))
+                    }
+                    return qsTr("All")
+                }
+                onActivated: function(idx) {
+                    const opts = backend.categoryOptions
+                    if (idx >= 0 && idx < opts.length)
+                        backend.categoryFilter = opts[idx].id
+                }
+                delegate: ItemDelegate {
+                    id: catDelegate
+                    required property var modelData
+                    required property int index
+                    width: ListView.view ? ListView.view.width : (categoryCombo.width - 8)
+                    implicitHeight: 28
+                    highlighted: categoryCombo.highlightedIndex === index
+                    background: Rectangle {
+                        radius: ui.pillRadius
+                        color: catDelegate.highlighted ? ui.selectionColor : (catDelegate.hovered ? ui.subtleFill : "transparent")
+                    }
+                    contentItem: RowLayout {
+                        spacing: 8
+                        Label {
+                            Layout.fillWidth: true
+                            elide: Text.ElideRight
+                            text: ui.categoryLabel(modelData.id)
+                            font.family: ui.uiFont
+                            font.pixelSize: ui.fontCaption
+                            color: theme.foreground
+                        }
+                        Label {
+                            text: ui.formatNumber(modelData.count)
+                            font.family: ui.uiFont
+                            font.pixelSize: ui.fontCaption
+                            color: ui.secondaryText
+                        }
+                    }
                 }
             }
-            currentIndex: {
-                const opts = backend.categoryOptions
-                for (let i = 0; i < opts.length; ++i) {
-                    if (opts[i].id === backend.categoryFilter)
-                        return i
-                }
-                return 0
-            }
-            displayText: {
-                const opts = backend.categoryOptions
-                if (currentIndex >= 0 && currentIndex < opts.length) {
-                    const opt = opts[currentIndex]
-                    return qsTr("%1 (%2)").arg(ui.categoryLabel(opt.id)).arg(ui.formatNumber(opt.count))
-                }
-                return ui.categoryLabel("")
-            }
-            onActivated: function(idx) {
-                const opts = backend.categoryOptions
-                if (idx >= 0 && idx < opts.length)
-                    backend.categoryFilter = opts[idx].id
-            }
-            delegate: ItemDelegate {
-                id: catDelegate
-                required property var modelData
-                required property int index
-                width: categoryCombo.width - 8
-                implicitHeight: 28
-                highlighted: categoryCombo.highlightedIndex === index
+
+            // Sort / Order selector with inline "Group into sections" footer toggle
+            ComboBox {
+                id: sortCombo
+                objectName: "sortCombo"
+                Layout.fillWidth: true
+                Layout.preferredWidth: 58
+                implicitHeight: 30
+                topInset: 0
+                bottomInset: 0
+                leftInset: 0
+                rightInset: 0
+                font.family: ui.uiFont
+                font.pixelSize: ui.fontCaption
+                Material.roundedScale: theme.radius
+                focusPolicy: Qt.NoFocus
+                model: root.sortModes
+                ToolTip.visible: hovered && !popup.visible
+                ToolTip.delay: 450
+                ToolTip.text: qsTr("Sort order and grouping (O)")
                 background: Rectangle {
                     radius: ui.pillRadius
-                    color: catDelegate.highlighted ? ui.selectionColor : (catDelegate.hovered ? ui.subtleFill : "transparent")
+                    color: sortCombo.hovered ? ui.subtleFill : ui.controlFill
+                    border.width: 1
+                    border.color: sortCombo.popup.visible ? theme.accent : ui.controlBorder
                 }
-                contentItem: RowLayout {
-                    spacing: 8
-                    Label {
-                        Layout.fillWidth: true
-                        elide: Text.ElideRight
-                        text: ui.categoryLabel(modelData.id)
-                        font.family: ui.uiFont
-                        font.pixelSize: ui.fontCaption
-                        color: theme.foreground
+                contentItem: Label {
+                    leftPadding: 7
+                    rightPadding: 20
+                    text: sortCombo.displayText
+                    font: sortCombo.font
+                    color: theme.foreground
+                    verticalAlignment: Text.AlignVCenter
+                    elide: Text.ElideRight
+                }
+                popup: Popup {
+                    y: sortCombo.height + 2
+                    width: Math.max(sortCombo.width, 224)
+                    implicitHeight: Math.min(340, sortPopupCol.implicitHeight + 8)
+                    padding: 4
+                    background: Rectangle {
+                        color: theme.background
+                        border.width: 1
+                        border.color: ui.controlBorder
+                        radius: ui.pillRadius
                     }
-                    Label {
-                        text: ui.formatNumber(modelData.count)
-                        font.family: ui.uiFont
-                        font.pixelSize: ui.fontCaption
-                        color: ui.secondaryText
+                    contentItem: ColumnLayout {
+                        id: sortPopupCol
+                        spacing: 4
+
+                        ListView {
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: contentHeight
+                            clip: true
+                            model: sortCombo.popup.visible ? sortCombo.delegateModel : null
+                            currentIndex: sortCombo.highlightedIndex
+                            ScrollIndicator.vertical: ScrollIndicator {}
+                        }
+
+                        Rectangle {
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: 1
+                            color: ui.borderColor
+                        }
+
+                        // Inline "Group into sections" toggle row
+                        Rectangle {
+                            id: groupToggleRow
+                            objectName: "groupSectionsToggle"
+                            Layout.fillWidth: true
+                            implicitHeight: 30
+                            radius: ui.pillRadius
+                            opacity: backend.sortSupportsGrouping ? 1.0 : 0.45
+                            color: (backend.sortSupportsGrouping && groupRowHover.hovered) ? ui.subtleFill : "transparent"
+
+                            HoverHandler { id: groupRowHover }
+
+                            RowLayout {
+                                anchors.fill: parent
+                                anchors.leftMargin: 8
+                                anchors.rightMargin: 8
+                                spacing: 8
+
+                                Rectangle {
+                                    Layout.preferredWidth: 15
+                                    Layout.preferredHeight: 15
+                                    radius: ui.pillRadius
+                                    color: (backend.groupingEnabled && backend.sortSupportsGrouping) ? theme.accent : "transparent"
+                                    border.width: 1
+                                    border.color: (backend.groupingEnabled && backend.sortSupportsGrouping)
+                                                  ? theme.accent
+                                                  : ui.alpha(theme.foreground, theme.light ? 0.34 : 0.28)
+
+                                    Label {
+                                        anchors.centerIn: parent
+                                        visible: backend.groupingEnabled && backend.sortSupportsGrouping
+                                        text: "✓"
+                                        font.pixelSize: ui.fontMicro
+                                        font.bold: true
+                                        color: theme.accentForeground
+                                    }
+                                }
+
+                                Label {
+                                    Layout.fillWidth: true
+                                    elide: Text.ElideRight
+                                    text: qsTr("Group into sections")
+                                    font.family: ui.uiFont
+                                    font.pixelSize: ui.fontCaption
+                                    color: theme.foreground
+                                }
+                            }
+
+                            MouseArea {
+                                anchors.fill: parent
+                                enabled: backend.sortSupportsGrouping
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: backend.groupingEnabled = !backend.groupingEnabled
+                            }
+                        }
                     }
+                }
+                currentIndex: {
+                    const idx = root.sortModes.indexOf(backend.sortMode)
+                    return idx >= 0 ? idx : 0
+                }
+                displayText: ui.sortModeLabel(backend.sortMode)
+                onActivated: function(idx) {
+                    if (idx >= 0 && idx < root.sortModes.length)
+                        backend.selectSortMode(root.sortModes[idx])
+                }
+                delegate: ItemDelegate {
+                    id: sortDelegate
+                    required property var modelData
+                    required property int index
+                    readonly property bool isActive: backend.sortMode === String(modelData)
+                    width: ListView.view ? ListView.view.width : (sortCombo.width - 8)
+                    implicitHeight: 28
+                    highlighted: sortCombo.highlightedIndex === index
+                    background: Rectangle {
+                        radius: ui.pillRadius
+                        color: sortDelegate.highlighted ? ui.selectionColor : (sortDelegate.hovered ? ui.subtleFill : "transparent")
+                    }
+                    contentItem: RowLayout {
+                        spacing: 8
+                        Label {
+                            Layout.fillWidth: true
+                            elide: Text.ElideRight
+                            text: ui.sortModeLabel(String(modelData))
+                            font.family: ui.uiFont
+                            font.pixelSize: ui.fontCaption
+                            font.weight: sortDelegate.isActive ? Font.DemiBold : Font.Normal
+                            color: sortDelegate.isActive ? theme.accent : theme.foreground
+                        }
+                        Label {
+                            visible: sortDelegate.isActive
+                            text: backend.sortDescending ? "↓" : "↑"
+                            font.family: ui.monoFont
+                            font.pixelSize: ui.fontCaption
+                            font.bold: true
+                            color: theme.accent
+                        }
+                    }
+                }
+            }
+
+            // 30x30 Sort Direction Toggle (Shift+O)
+            OmakitButton {
+                id: sortDirectionBtn
+                objectName: "sortDirectionBtn"
+                compact: true
+                Layout.preferredWidth: 30
+                Layout.preferredHeight: 30
+                implicitWidth: 30
+                implicitHeight: 30
+                leftPadding: 0
+                rightPadding: 0
+                text: backend.sortDescending ? "↓" : "↑"
+                font.bold: true
+                onClicked: backend.toggleSortDirection()
+                ToolTip.visible: hovered
+                ToolTip.delay: 450
+                ToolTip.text: {
+                    const m = backend.sortMode
+                    if (m === "machine_modified" || m === "machine_added" || m === "manifest_updated")
+                        return backend.sortDescending
+                               ? qsTr("Newest first (Shift+O to reverse)")
+                               : qsTr("Oldest first (Shift+O to reverse)")
+                    if (m === "name")
+                        return backend.sortDescending
+                               ? qsTr("Z → A (Shift+O to reverse)")
+                               : qsTr("A → Z (Shift+O to reverse)")
+                    return backend.sortDescending
+                           ? qsTr("Descending (Shift+O to reverse)")
+                           : qsTr("Ascending (Shift+O to reverse)")
                 }
             }
         }

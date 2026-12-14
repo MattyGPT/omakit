@@ -68,6 +68,8 @@ Item {
 
     readonly property var localModLines: (detail && detail.localModifications) ? detail.localModifications : []
     readonly property bool hasHighRiskWarning: {
+        if (detail && detail.hasHighRiskWarning !== undefined)
+            return Boolean(detail.hasHighRiskWarning)
         if (localModLines.length > 0)
             return true
         for (let i = 0; i < warningLines.length; ++i) {
@@ -77,6 +79,48 @@ Item {
         }
         return false
     }
+
+    readonly property string machineModifiedAt: detail.machineModifiedAt ? String(detail.machineModifiedAt) : ""
+    readonly property string machineCreatedAt: detail.machineCreatedAt ? String(detail.machineCreatedAt) : ""
+    readonly property string machineTimestampSource: detail.machineTimestampSource ? String(detail.machineTimestampSource) : ""
+    readonly property string manifestUpdatedAt: detail.manifestUpdatedAt ? String(detail.manifestUpdatedAt) : ""
+    readonly property string manifestAddedAt: detail.manifestAddedAt ? String(detail.manifestAddedAt) : ""
+    readonly property string upstreamCommitAt: detail.upstreamCommitAt ? String(detail.upstreamCommitAt) : ""
+    readonly property string driftDirection: detail.driftDirection ? String(detail.driftDirection) : ""
+    readonly property bool hasDistinctCreatedAt: {
+        if (!machineCreatedAt || !machineModifiedAt)
+            return false
+        const a = new Date(machineCreatedAt).getTime()
+        const b = new Date(machineModifiedAt).getTime()
+        return !isNaN(a) && !isNaN(b) && Math.abs(b - a) >= 3600000
+    }
+    readonly property bool hasDistinctManifestAddedAt: {
+        if (!manifestAddedAt || !manifestUpdatedAt)
+            return false
+        const a = new Date(manifestAddedAt).getTime()
+        const b = new Date(manifestUpdatedAt).getTime()
+        return !isNaN(a) && !isNaN(b) && Math.abs(b - a) >= 3600000
+    }
+    readonly property bool hasTimelineData: machineModifiedAt.length > 0
+                                            || machineCreatedAt.length > 0
+                                            || manifestUpdatedAt.length > 0
+                                            || manifestAddedAt.length > 0
+                                            || upstreamCommitAt.length > 0
+    readonly property string deltaBadgeText: backend.importedMode
+                                             ? ui.formatDeltaBadge(machineModifiedAt, manifestUpdatedAt, driftDirection)
+                                             : ""
+    readonly property color deltaBadgeColor: {
+        if (driftDirection === "machine_newer") return ui.yellowColor
+        if (driftDirection === "manifest_newer") return theme.accent
+        if (driftDirection === "in_sync") return ui.greenColor
+        return ui.secondaryText
+    }
+    readonly property var stackIdList: (!isStack && detail && detail.stackIds) ? detail.stackIds : []
+    readonly property bool hasServiceMeta: Boolean(detail.schedule && String(detail.schedule).length > 0)
+                                           || Boolean(detail.execStart && String(detail.execStart).length > 0)
+                                           || Boolean(detail.group && String(detail.group).length > 0)
+
+    Component.onCompleted: root.commandTab = root.primaryIsDestructive ? 1 : 0
 
     function toggleCommandTab() {
         commandTab = commandTab === 0 ? 1 : 0
@@ -121,10 +165,12 @@ Item {
         target: backend
         function onSelectionChanged() {
             root.diffExpanded = false
-            root.commandTab = backend.importedMode ? 0 : 1
+            root.commandTab = root.primaryIsDestructive ? 1 : 0
+            if (detailScroll.ScrollBar.vertical)
+                detailScroll.ScrollBar.vertical.position = 0
         }
         function onStateChanged() {
-            root.commandTab = backend.importedMode ? 0 : 1
+            root.commandTab = root.primaryIsDestructive ? 1 : 0
         }
     }
 
@@ -410,6 +456,7 @@ Item {
                 readonly property color bannerColor: root.hasHighRiskWarning ? ui.redColor : ui.yellowColor
                 implicitHeight: warnContent.implicitHeight + 20
                 radius: theme.radius
+                clip: true
                 color: ui.alpha(bannerColor, ui.pillAlpha)
                 border.width: 1
                 border.color: ui.alpha(bannerColor, 0.35)
@@ -418,7 +465,11 @@ Item {
                     anchors.left: parent.left
                     anchors.top: parent.top
                     anchors.bottom: parent.bottom
+                    anchors.leftMargin: 1
+                    anchors.topMargin: Math.max(1, Math.min(6, theme.radius))
+                    anchors.bottomMargin: Math.max(1, Math.min(6, theme.radius))
                     width: 3
+                    radius: Math.min(2, ui.pillRadius)
                     color: warnBanner.bannerColor
                 }
 
@@ -477,6 +528,210 @@ Item {
                 }
             }
 
+            // 4b. Dual-Column Timeline & Provenance Card (On This Machine vs In Manifest)
+            Rectangle {
+                id: timelineCard
+                objectName: "timelineProvenanceCard"
+                Layout.fillWidth: true
+                visible: root.hasTimelineData
+                implicitHeight: timelineCardCol.implicitHeight
+                radius: theme.radius
+                color: ui.cardColor
+                border.width: 1
+                border.color: ui.borderColor
+
+                readonly property bool showManifestCol: backend.importedMode
+                                                        || root.upstreamCommitAt.length > 0
+
+                ColumnLayout {
+                    id: timelineCardCol
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    spacing: 0
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Layout.leftMargin: 12
+                        Layout.rightMargin: 12
+                        Layout.topMargin: 8
+                        Layout.bottomMargin: 8
+                        spacing: 8
+
+                        Label {
+                            Layout.fillWidth: true
+                            text: qsTr("Timeline & Provenance")
+                            font.pixelSize: ui.fontMicro
+                            font.weight: Font.DemiBold
+                            font.capitalization: Font.AllUppercase
+                            font.letterSpacing: 0.8
+                            color: ui.secondaryText
+                        }
+
+                        Rectangle {
+                            visible: root.deltaBadgeText.length > 0
+                            implicitWidth: deltaLbl.implicitWidth + 10
+                            implicitHeight: 20
+                            radius: ui.pillRadius
+                            color: ui.alpha(root.deltaBadgeColor, ui.pillAlpha)
+                            border.width: 1
+                            border.color: ui.alpha(root.deltaBadgeColor, 0.4)
+
+                            Label {
+                                id: deltaLbl
+                                anchors.centerIn: parent
+                                text: root.deltaBadgeText
+                                font.pixelSize: ui.fontMicro
+                                font.weight: Font.Medium
+                                color: root.deltaBadgeColor
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: 1
+                        color: ui.borderColor
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Layout.margins: 12
+                        spacing: 16
+
+                        // Left Column: On This Machine
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            Layout.alignment: Qt.AlignTop
+                            spacing: 3
+
+                            RowLayout {
+                                spacing: 6
+                                Rectangle {
+                                    Layout.preferredWidth: 6
+                                    Layout.preferredHeight: 6
+                                    radius: 3
+                                    color: (root.machineModifiedAt.length > 0 || root.machineCreatedAt.length > 0)
+                                           ? ui.greenColor
+                                           : ui.tertiaryText
+                                }
+                                Label {
+                                    text: qsTr("On This Machine")
+                                    font.pixelSize: ui.fontCaption
+                                    font.weight: Font.DemiBold
+                                    color: ui.secondaryText
+                                }
+                            }
+
+                            Label {
+                                Layout.fillWidth: true
+                                wrapMode: Text.Wrap
+                                font.pixelSize: ui.fontBody
+                                font.weight: Font.DemiBold
+                                color: (root.machineModifiedAt.length > 0 || root.machineCreatedAt.length > 0)
+                                       ? theme.foreground
+                                       : ui.tertiaryText
+                                text: {
+                                    const ts = root.machineModifiedAt || root.machineCreatedAt
+                                    if (!ts)
+                                        return qsTr("Not recorded on this machine")
+                                    const rel = ui.formatRelativeTime(ts)
+                                    const abs = ui.formatTimestamp(ts)
+                                    return rel === abs ? abs : qsTr("%1 · %2").arg(rel).arg(abs)
+                                }
+                            }
+
+                            Label {
+                                Layout.fillWidth: true
+                                visible: root.machineTimestampSource.length > 0
+                                wrapMode: Text.Wrap
+                                font.pixelSize: ui.fontCaption
+                                color: ui.tertiaryText
+                                text: ui.timestampSourceLabel(root.machineTimestampSource)
+                            }
+
+                            Label {
+                                Layout.fillWidth: true
+                                visible: root.hasDistinctCreatedAt
+                                wrapMode: Text.Wrap
+                                font.pixelSize: ui.fontCaption
+                                color: ui.secondaryText
+                                text: qsTr("First added: %1").arg(ui.formatTimestamp(root.machineCreatedAt))
+                            }
+                        }
+
+                        // Center vertical divider
+                        Rectangle {
+                            visible: timelineCard.showManifestCol
+                            Layout.preferredWidth: 1
+                            Layout.fillHeight: true
+                            color: ui.borderColor
+                        }
+
+                        // Right Column: In Manifest
+                        ColumnLayout {
+                            visible: timelineCard.showManifestCol
+                            Layout.fillWidth: true
+                            Layout.alignment: Qt.AlignTop
+                            spacing: 3
+
+                            RowLayout {
+                                spacing: 6
+                                Rectangle {
+                                    Layout.preferredWidth: 6
+                                    Layout.preferredHeight: 6
+                                    radius: 3
+                                    color: (root.manifestUpdatedAt.length > 0 || root.manifestAddedAt.length > 0)
+                                           ? theme.accent
+                                           : ui.tertiaryText
+                                }
+                                Label {
+                                    text: qsTr("In Manifest")
+                                    font.pixelSize: ui.fontCaption
+                                    font.weight: Font.DemiBold
+                                    color: ui.secondaryText
+                                }
+                            }
+
+                            Label {
+                                Layout.fillWidth: true
+                                wrapMode: Text.Wrap
+                                font.pixelSize: ui.fontBody
+                                font.weight: Font.DemiBold
+                                color: (root.manifestUpdatedAt.length > 0 || root.manifestAddedAt.length > 0)
+                                       ? theme.foreground
+                                       : ui.tertiaryText
+                                text: {
+                                    const ts = root.manifestUpdatedAt || root.manifestAddedAt
+                                    if (!ts)
+                                        return qsTr("Unrecorded")
+                                    const rel = ui.formatRelativeTime(ts)
+                                    const abs = ui.formatTimestamp(ts)
+                                    return rel === abs ? abs : qsTr("%1 · %2").arg(rel).arg(abs)
+                                }
+                            }
+
+                            Label {
+                                Layout.fillWidth: true
+                                visible: root.hasDistinctManifestAddedAt
+                                wrapMode: Text.Wrap
+                                font.pixelSize: ui.fontCaption
+                                color: ui.secondaryText
+                                text: qsTr("First recorded: %1").arg(ui.formatTimestamp(root.manifestAddedAt))
+                            }
+
+                            Label {
+                                Layout.fillWidth: true
+                                visible: root.upstreamCommitAt.length > 0
+                                wrapMode: Text.Wrap
+                                font.pixelSize: ui.fontCaption
+                                color: ui.tertiaryText
+                                text: qsTr("Upstream commit: %1").arg(ui.formatTimestamp(root.upstreamCommitAt))
+                            }
+                        }
+                    }
+                }
+            }
+
             // 5. Before -> After Defaults Comparison Card
             Rectangle {
                 Layout.fillWidth: true
@@ -514,7 +769,7 @@ Item {
                     }
 
                     Label {
-                        text: "→"
+                        text: root.rightToLeft ? "←" : "→"
                         font.pixelSize: ui.fontHeading
                         font.bold: true
                         color: theme.accent
@@ -741,17 +996,33 @@ Item {
                         Layout.margins: 10
                         spacing: 8
 
-                        Label {
+                        ColumnLayout {
                             Layout.fillWidth: true
-                            elide: Text.ElideRight
-                            text: root.diffLinesAll.length > 0
-                                  ? qsTr("Diff vs Stock")
-                                  : qsTr("Config Content")
-                            font.pixelSize: ui.fontMicro
-                            font.weight: Font.DemiBold
-                            font.capitalization: Font.AllUppercase
-                            font.letterSpacing: 0.8
-                            color: ui.secondaryText
+                            spacing: 2
+
+                            Label {
+                                Layout.fillWidth: true
+                                elide: Text.ElideRight
+                                text: root.diffLinesAll.length > 0
+                                      ? qsTr("Diff vs Stock")
+                                      : qsTr("Config Content")
+                                font.pixelSize: ui.fontMicro
+                                font.weight: Font.DemiBold
+                                font.capitalization: Font.AllUppercase
+                                font.letterSpacing: 0.8
+                                color: ui.secondaryText
+                            }
+
+                            Label {
+                                Layout.fillWidth: true
+                                visible: Boolean(root.detail.diffStockPath && String(root.detail.diffStockPath).length > 0)
+                                elide: Text.ElideMiddle
+                                font.family: ui.monoFont
+                                font.pixelSize: ui.fontMicro
+                                color: ui.tertiaryText
+                                LayoutMirroring.enabled: false
+                                text: String(root.detail.diffStockPath || "")
+                            }
                         }
 
                         OmakitButton {
@@ -1057,6 +1328,158 @@ Item {
                 }
             }
 
+            // 10b. Parent Composite Stack Back-Links
+            ColumnLayout {
+                Layout.fillWidth: true
+                visible: root.stackIdList.length > 0
+                spacing: 6
+
+                Label {
+                    text: qsTr("Part of Stack")
+                    font.pixelSize: ui.fontMicro
+                    font.weight: Font.DemiBold
+                    font.capitalization: Font.AllUppercase
+                    font.letterSpacing: 0.8
+                    color: ui.secondaryText
+                }
+
+                Flow {
+                    Layout.fillWidth: true
+                    spacing: 6
+
+                    Repeater {
+                        model: root.stackIdList
+                        delegate: Rectangle {
+                            id: stackChip
+                            required property var modelData
+                            readonly property string sid: String(modelData)
+                            implicitWidth: stackChipRow.implicitWidth + 16
+                            implicitHeight: 26
+                            radius: ui.pillRadius
+                            color: stackChipHover.hovered
+                                   ? ui.alpha(theme.accent, ui.pillAlpha + 0.06)
+                                   : ui.alpha(theme.accent, ui.pillAlpha)
+                            border.width: 1
+                            border.color: ui.alpha(theme.accent, 0.4)
+
+                            HoverHandler { id: stackChipHover }
+
+                            RowLayout {
+                                id: stackChipRow
+                                anchors.centerIn: parent
+                                spacing: 5
+
+                                Label {
+                                    font.pixelSize: ui.fontCaption
+                                    font.weight: Font.Medium
+                                    color: theme.accent
+                                    text: stackChip.sid.startsWith("stack:")
+                                          ? stackChip.sid.slice(6)
+                                          : stackChip.sid
+                                }
+
+                                Label {
+                                    font.pixelSize: ui.fontCaption
+                                    color: theme.accent
+                                    text: root.rightToLeft ? "←" : "→"
+                                }
+                            }
+
+                            MouseArea {
+                                anchors.fill: parent
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: {
+                                    backend.stacksScope = true
+                                    backend.selectStack(stackChip.sid)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 10c. Service / Timer / Package Group Details
+            Rectangle {
+                Layout.fillWidth: true
+                visible: root.hasServiceMeta
+                implicitHeight: svcMetaCol.implicitHeight + 20
+                radius: theme.radius
+                color: ui.cardColor
+                border.width: 1
+                border.color: ui.borderColor
+
+                ColumnLayout {
+                    id: svcMetaCol
+                    anchors.fill: parent
+                    anchors.margins: 10
+                    spacing: 6
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        visible: Boolean(root.detail.schedule && String(root.detail.schedule).length > 0)
+                        spacing: 10
+
+                        Label {
+                            text: qsTr("Schedule")
+                            font.pixelSize: ui.fontCaption
+                            font.weight: Font.DemiBold
+                            color: ui.secondaryText
+                        }
+                        Label {
+                            Layout.fillWidth: true
+                            wrapMode: Text.WrapAnywhere
+                            font.family: ui.monoFont
+                            font.pixelSize: ui.fontCaption
+                            color: theme.foreground
+                            LayoutMirroring.enabled: false
+                            text: String(root.detail.schedule || "")
+                        }
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        visible: Boolean(root.detail.execStart && String(root.detail.execStart).length > 0)
+                        spacing: 10
+
+                        Label {
+                            text: qsTr("Command")
+                            font.pixelSize: ui.fontCaption
+                            font.weight: Font.DemiBold
+                            color: ui.secondaryText
+                        }
+                        Label {
+                            Layout.fillWidth: true
+                            wrapMode: Text.WrapAnywhere
+                            font.family: ui.monoFont
+                            font.pixelSize: ui.fontCaption
+                            color: theme.foreground
+                            LayoutMirroring.enabled: false
+                            text: String(root.detail.execStart || "")
+                        }
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        visible: Boolean(root.detail.group && String(root.detail.group).length > 0)
+                        spacing: 10
+
+                        Label {
+                            text: qsTr("Group")
+                            font.pixelSize: ui.fontCaption
+                            font.weight: Font.DemiBold
+                            color: ui.secondaryText
+                        }
+                        Label {
+                            Layout.fillWidth: true
+                            elide: Text.ElideRight
+                            font.pixelSize: ui.fontCaption
+                            color: theme.foreground
+                            text: String(root.detail.group || "")
+                        }
+                    }
+                }
+            }
+
             // 11. Compact Metadata Footer
             Flow {
                 Layout.fillWidth: true
@@ -1068,7 +1491,7 @@ Item {
                     visible: Boolean(root.detail.sourceType)
                     font.pixelSize: ui.fontCaption
                     color: ui.tertiaryText
-                    text: qsTr("Source: %1").arg(String(root.detail.sourceType || ""))
+                    text: qsTr("Source: %1").arg(ui.sourceTypeLabel(String(root.detail.sourceType || "")))
                 }
                 Label {
                     visible: Boolean(root.detail.sourceRepo)
