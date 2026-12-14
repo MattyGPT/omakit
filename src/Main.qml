@@ -392,6 +392,8 @@ ApplicationWindow {
             if (src === "local-binary") return qsTr("Local Binary")
             if (src === "webapp") return qsTr("Web App")
             if (src === "hook") return qsTr("Hook")
+            if (src === "flatpak") return qsTr("Flatpak")
+            if (src === "user-font") return qsTr("User Font")
             return src
         }
 
@@ -408,6 +410,8 @@ ApplicationWindow {
             if (sub === "local-theme") return qsTr("Local Theme")
             if (sub === "user") return qsTr("User")
             if (sub === "system") return qsTr("System")
+            if (sub === "flatpak") return qsTr("Flatpak")
+            if (sub === "user-font") return qsTr("User Font")
             return sub
         }
 
@@ -447,6 +451,7 @@ ApplicationWindow {
             if (cat === "hooks") return qsTr("Hooks")
             if (cat === "external_software") return qsTr("External")
             if (cat === "languages") return qsTr("Languages")
+            if (cat === "fonts") return qsTr("Fonts")
             if (cat === "composite_stacks") return qsTr("Composite Stack")
             return cat
         }
@@ -564,7 +569,7 @@ ApplicationWindow {
     Shortcut { sequence: "Ctrl+Return"; enabled: !dialogs.anyOpen; onActivated: queueDrawer.requestExecuteQueue() }
 
     Shortcut { sequence: "Ctrl+O"; enabled: !dialogs.anyOpen; onActivated: backend.openManifestDialog() }
-    Shortcut { sequence: "Ctrl+E"; enabled: !dialogs.anyOpen; onActivated: backend.exportManifestDialog() }
+    Shortcut { sequence: "Ctrl+E"; enabled: !dialogs.anyOpen; onActivated: dialogs.openExportSheet() }
     Shortcut { sequence: "Ctrl+R"; enabled: !dialogs.anyOpen; onActivated: backend.refreshLiveScan() }
     Shortcut { sequence: "Ctrl+L"; enabled: !dialogs.anyOpen && backend.importedMode; onActivated: backend.returnToLocalAudit() }
 
@@ -669,7 +674,9 @@ ApplicationWindow {
                                 Layout.preferredWidth: 7
                                 Layout.preferredHeight: 7
                                 radius: 4
-                                color: backend.importedMode ? theme.accent : themeUi.greenColor
+                                color: (backend.importedMode && backend.manifestDirty)
+                                       ? themeUi.yellowColor
+                                       : (backend.importedMode ? theme.accent : themeUi.greenColor)
                             }
 
                             Label {
@@ -684,8 +691,37 @@ ApplicationWindow {
                                 color: theme.foreground
                             }
 
+                            // Compact Bundle indicator pill when viewing a .omakit-bundle.tar.zst archive
+                            Rectangle {
+                                objectName: "bundleModeBadge"
+                                visible: backend.importedMode && backend.isBundleMode
+                                implicitWidth: bdlLbl.implicitWidth + 8
+                                implicitHeight: 16
+                                radius: themeUi.pillRadius
+                                color: themeUi.alpha(themeUi.cyanColor, themeUi.pillAlpha)
+                                border.width: 1
+                                border.color: themeUi.alpha(themeUi.cyanColor, 0.4)
+
+                                Label {
+                                    id: bdlLbl
+                                    anchors.centerIn: parent
+                                    text: qsTr("Bundle")
+                                    font.pixelSize: themeUi.fontMicro
+                                    font.weight: Font.DemiBold
+                                    color: themeUi.cyanColor
+                                }
+                            }
+
+                            // Subtle unsaved changes dot when local tweaks were pulled into open manifest
                             Label {
-                                visible: backend.sourceTimestamp.length > 0 && win.width >= 920
+                                visible: backend.importedMode && backend.manifestDirty
+                                text: "●"
+                                font.pixelSize: themeUi.fontMicro
+                                color: themeUi.yellowColor
+                            }
+
+                            Label {
+                                visible: backend.sourceTimestamp.length > 0 && win.width >= 960
                                 text: themeUi.formatRelativeTime(backend.sourceTimestamp)
                                 font.pixelSize: themeUi.fontMicro
                                 color: themeUi.tertiaryText
@@ -710,6 +746,21 @@ ApplicationWindow {
                                 }
                             }
                         }
+                    }
+
+                    // Crisp Save Manifest CTA when imported manifest/bundle has pulled updates
+                    OmakitButton {
+                        id: saveManifestHeaderBtn
+                        objectName: "saveManifestHeaderBtn"
+                        visible: backend.importedMode && backend.manifestDirty
+                        compact: true
+                        highlighted: true
+                        implicitHeight: 28
+                        text: qsTr("Save Manifest")
+                        onClicked: backend.saveOpenManifest()
+                        ToolTip.visible: hovered
+                        ToolTip.delay: 400
+                        ToolTip.text: qsTr("Write pulled machine changes back to the open manifest")
                     }
 
                     // Segmented Mode Switcher: Manage | Walkthrough
@@ -799,17 +850,18 @@ ApplicationWindow {
                         onClicked: backend.openManifestDialog()
                         ToolTip.visible: hovered
                         ToolTip.delay: 450
-                        ToolTip.text: qsTr("Open external manifest (Ctrl+O)")
+                        ToolTip.text: qsTr("Open manifest (.json) or setup bundle (.tar.zst) (Ctrl+O)")
                     }
 
                     OmakitButton {
+                        objectName: "exportHeaderBtn"
                         compact: true
                         implicitHeight: 28
                         text: qsTr("Export")
-                        onClicked: backend.exportManifestDialog()
+                        onClicked: dialogs.openExportSheet()
                         ToolTip.visible: hovered
                         ToolTip.delay: 450
-                        ToolTip.text: qsTr("Export manifest (Ctrl+E)")
+                        ToolTip.text: qsTr("Export manifest or portable setup bundle (Ctrl+E)")
                     }
 
                     OmakitButton {
@@ -1227,6 +1279,91 @@ ApplicationWindow {
                     anchors.fill: parent
                     cursorShape: Qt.PointingHandCursor
                     onClicked: backend.revealPath(backend.sourceManifestPath)
+                }
+            }
+
+            // Parity Progress Meter & Bi-Directional Sync Controls (Imported Mode)
+            Rectangle {
+                id: overviewParityBox
+                visible: backend.importedMode
+                Layout.fillWidth: true
+                readonly property var ps: backend.paritySummary || ({})
+                implicitHeight: ovParityCol.implicitHeight + 16
+                radius: themeUi.pillRadius
+                color: themeUi.recessedColor
+                border.width: 1
+                border.color: themeUi.borderColor
+
+                ColumnLayout {
+                    id: ovParityCol
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.margins: 8
+                    spacing: 6
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 6
+
+                        Label {
+                            Layout.fillWidth: true
+                            elide: Text.ElideRight
+                            font.pixelSize: themeUi.fontCaption
+                            font.weight: Font.DemiBold
+                            color: theme.foreground
+                            text: qsTr("%1 / %2 portable matched (%3%) · %4 remaining")
+                                  .arg(themeUi.formatNumber(Number(overviewParityBox.ps.matchedPortable || 0)))
+                                  .arg(themeUi.formatNumber(Number(overviewParityBox.ps.totalPortable || 0)))
+                                  .arg(themeUi.formatNumber(Number(overviewParityBox.ps.percentComplete || 0)))
+                                  .arg(themeUi.formatNumber(Number(overviewParityBox.ps.remainingPortable || 0)))
+                        }
+
+                        Label {
+                            visible: backend.isBundleMode
+                            font.pixelSize: themeUi.fontMicro
+                            font.weight: Font.DemiBold
+                            color: themeUi.cyanColor
+                            text: qsTr("Bundle")
+                        }
+                    }
+
+                    ProgressBar {
+                        Layout.fillWidth: true
+                        from: 0
+                        to: 100
+                        value: Number(overviewParityBox.ps.percentComplete || 0)
+                    }
+
+                    Flow {
+                        Layout.fillWidth: true
+                        spacing: 6
+
+                        OmakitButton {
+                            visible: backend.differsCount > 0
+                            compact: true
+                            text: qsTr("Pull All Drifted (%1)").arg(themeUi.formatNumber(backend.differsCount))
+                            onClicked: backend.absorbAllDriftedToManifest()
+                        }
+
+                        OmakitButton {
+                            visible: backend.manifestDirty
+                            compact: true
+                            highlighted: true
+                            text: qsTr("Save Manifest")
+                            onClicked: backend.saveOpenManifest()
+                        }
+
+                        OmakitButton {
+                            visible: Number(overviewParityBox.ps.manualRemaining || 0) > 0
+                            compact: true
+                            text: qsTr("Manual Checklist (%1)").arg(themeUi.formatNumber(Number(overviewParityBox.ps.manualRemaining || 0)))
+                            onClicked: {
+                                overviewPopup.close()
+                                backend.exportManualChecklistDialog()
+                            }
+                        }
+                    }
                 }
             }
 

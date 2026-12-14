@@ -9,7 +9,7 @@ Item {
     required property var ui
     required property bool rightToLeft
 
-    readonly property bool anyOpen: help.opened || quitDialog.opened || confirmActionDialog.opened || backupsDialog.opened
+    readonly property bool anyOpen: help.opened || quitDialog.opened || confirmActionDialog.opened || backupsDialog.opened || exportDialog.opened
     readonly property alias helpPopup: help
 
     property string pendingTargetId: ""
@@ -24,7 +24,27 @@ Item {
     property var expandedBackupDiff: ({})
     property string confirmRestoreId: ""
 
+    // Export for New Machine readiness sheet state (0 = JSON, 1 = Portable Bundle)
+    property bool exportIncludePersonal: false
+    property bool exportIncludeMachine: false
+    property bool exportEmbedPayloads: true
+    property int exportFormat: 0
+    property var exportReadiness: ({})
+
     signal quitConfirmed()
+
+    function refreshExportReadiness() {
+        exportReadiness = backend.exportReadinessSummary(
+            exportIncludePersonal,
+            exportIncludeMachine,
+            exportFormat === 1 ? true : exportEmbedPayloads
+        )
+    }
+
+    function openExportSheet() {
+        refreshExportReadiness()
+        exportDialog.open()
+    }
 
     function toggleHelp() {
         if (help.opened)
@@ -79,6 +99,10 @@ Item {
     function closeTopPopup() {
         if (help.opened) {
             help.close()
+            return true
+        }
+        if (exportDialog.opened) {
+            exportDialog.close()
             return true
         }
         if (backupsDialog.opened) {
@@ -1130,6 +1154,417 @@ Item {
                 OmakitButton {
                     text: qsTr("Close")
                     onClicked: backupsDialog.close()
+                }
+            }
+        }
+    }
+
+    // --- 5. Export for New Machine Readiness Sheet (Single-File JSON & Portable Setup Bundle) ---
+    Popup {
+        id: exportDialog
+        objectName: "exportDialog"
+        anchors.centerIn: Overlay.overlay
+        width: Overlay.overlay ? Math.min(640, Overlay.overlay.width - 48) : 600
+        modal: true
+        focus: true
+        padding: 20
+        font.family: ui.uiFont
+        Overlay.modal: Rectangle { color: Qt.rgba(0, 0, 0, theme.light ? 0.35 : 0.58) }
+        background: Rectangle {
+            color: theme.background
+            border.color: ui.selectionColor
+            border.width: 1
+            radius: theme.radius
+        }
+
+        readonly property var rd: root.exportReadiness || ({})
+        readonly property var rdWarnings: (rd && rd.warnings) ? rd.warnings : []
+
+        contentItem: ColumnLayout {
+            spacing: 14
+            LayoutMirroring.enabled: root.rightToLeft
+            LayoutMirroring.childrenInherit: true
+
+            // Header
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 2
+
+                    Label {
+                        Layout.fillWidth: true
+                        text: qsTr("Export for New Machine")
+                        font.pixelSize: ui.fontHeading
+                        font.weight: Font.DemiBold
+                        color: theme.foreground
+                    }
+
+                    Label {
+                        Layout.fillWidth: true
+                        wrapMode: Text.Wrap
+                        font.pixelSize: ui.fontCaption
+                        color: ui.secondaryText
+                        text: qsTr("Choose which customization tiers to include and how to package files for bringing a fresh Omarchy installation up to parity.")
+                    }
+                }
+            }
+
+            Rectangle {
+                Layout.fillWidth: true
+                Layout.preferredHeight: 1
+                color: ui.borderColor
+            }
+
+            // Live Readiness Summary Cards
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+
+                Repeater {
+                    model: [
+                        {
+                            value: Number(exportDialog.rd.autoRecreatableCount || 0),
+                            label: qsTr("Auto-recreatable"),
+                            color: ui.greenColor
+                        },
+                        {
+                            value: Number(exportDialog.rd.totalExported || 0),
+                            label: qsTr("Items Exported"),
+                            color: theme.foreground
+                        },
+                        {
+                            value: Number(exportDialog.rd.payloadItemCount || 0),
+                            label: qsTr("Payload Files"),
+                            color: theme.accent
+                        },
+                        {
+                            value: Number(exportDialog.rd.redactedSecretCount || 0),
+                            label: qsTr("Secrets Redacted"),
+                            color: Number(exportDialog.rd.redactedSecretCount || 0) > 0 ? ui.cyanColor : ui.secondaryText
+                        }
+                    ]
+
+                    delegate: Rectangle {
+                        required property var modelData
+                        Layout.fillWidth: true
+                        implicitHeight: 50
+                        radius: ui.pillRadius
+                        color: ui.recessedColor
+                        border.width: 1
+                        border.color: ui.borderColor
+
+                        ColumnLayout {
+                            anchors.centerIn: parent
+                            spacing: 1
+
+                            Label {
+                                Layout.alignment: Qt.AlignHCenter
+                                text: ui.formatNumber(modelData.value)
+                                font.pixelSize: ui.fontHeading
+                                font.weight: Font.DemiBold
+                                color: modelData.color
+                            }
+                            Label {
+                                Layout.alignment: Qt.AlignHCenter
+                                text: modelData.label
+                                font.pixelSize: ui.fontMicro
+                                color: ui.secondaryText
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Tier Breakdown Strip
+            Label {
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                font.pixelSize: ui.fontCaption
+                color: ui.secondaryText
+                text: qsTr("Portable %1 · Personal %2 · Machine %3 · Manual steps %4")
+                      .arg(ui.formatNumber(Number(exportDialog.rd.portableCount || 0)))
+                      .arg(ui.formatNumber(Number(exportDialog.rd.personalCount || 0)))
+                      .arg(ui.formatNumber(Number(exportDialog.rd.machineSpecificCount || 0)))
+                      .arg(ui.formatNumber(Number(exportDialog.rd.manualOnlyCount || 0)))
+            }
+
+            // Tier Inclusion Toggles
+            Flow {
+                Layout.fillWidth: true
+                spacing: 16
+
+                CheckBox {
+                    objectName: "exportIncludePersonalCheck"
+                    padding: 0
+                    focusPolicy: Qt.NoFocus
+                    font.family: ui.uiFont
+                    font.pixelSize: ui.fontCaption
+                    Material.roundedScale: theme.radius
+                    text: qsTr("Include Personal items")
+                    checked: root.exportIncludePersonal
+                    onToggled: {
+                        root.exportIncludePersonal = checked
+                        root.refreshExportReadiness()
+                    }
+                }
+
+                CheckBox {
+                    objectName: "exportIncludeMachineCheck"
+                    padding: 0
+                    focusPolicy: Qt.NoFocus
+                    font.family: ui.uiFont
+                    font.pixelSize: ui.fontCaption
+                    Material.roundedScale: theme.radius
+                    text: qsTr("Include Machine-specific items")
+                    checked: root.exportIncludeMachine
+                    onToggled: {
+                        root.exportIncludeMachine = checked
+                        root.refreshExportReadiness()
+                    }
+                }
+            }
+
+            // Format Selector (Option A: Single-File JSON vs Option B: Portable Setup Bundle)
+            ColumnLayout {
+                Layout.fillWidth: true
+                spacing: 8
+
+                // Option A: Single-File Manifest (.json)
+                Rectangle {
+                    id: jsonFormatCard
+                    objectName: "exportFormatJsonCard"
+                    Layout.fillWidth: true
+                    implicitHeight: jsonFmtCol.implicitHeight + 20
+                    radius: ui.pillRadius
+                    color: root.exportFormat === 0 ? ui.alpha(theme.accent, ui.pillAlpha) : ui.surfaceColor
+                    border.width: 1
+                    border.color: root.exportFormat === 0 ? ui.alpha(theme.accent, 0.55) : ui.borderColor
+
+                    MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            root.exportFormat = 0
+                            root.refreshExportReadiness()
+                        }
+                    }
+
+                    ColumnLayout {
+                        id: jsonFmtCol
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.top: parent.top
+                        anchors.margins: 10
+                        spacing: 6
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 8
+
+                            Rectangle {
+                                Layout.preferredWidth: 14
+                                Layout.preferredHeight: 14
+                                radius: 7
+                                color: "transparent"
+                                border.width: 2
+                                border.color: root.exportFormat === 0 ? theme.accent : ui.tertiaryText
+
+                                Rectangle {
+                                    anchors.centerIn: parent
+                                    visible: root.exportFormat === 0
+                                    width: 6
+                                    height: 6
+                                    radius: 3
+                                    color: theme.accent
+                                }
+                            }
+
+                            Label {
+                                Layout.fillWidth: true
+                                text: qsTr("Single-File Manifest (.json)")
+                                font.pixelSize: ui.fontBody
+                                font.weight: Font.DemiBold
+                                color: theme.foreground
+                            }
+
+                            Label {
+                                font.family: ui.monoFont
+                                font.pixelSize: ui.fontMicro
+                                color: ui.secondaryText
+                                text: ui.formatBytes(exportDialog.rd.estimatedJsonBytes || 0)
+                            }
+                        }
+
+                        Label {
+                            Layout.fillWidth: true
+                            Layout.leftMargin: 22
+                            wrapMode: Text.Wrap
+                            font.pixelSize: ui.fontCaption
+                            color: ui.secondaryText
+                            text: qsTr("Git-friendly JSON manifest for sharing or version control.")
+                        }
+
+                        CheckBox {
+                            objectName: "exportEmbedPayloadsCheck"
+                            Layout.leftMargin: 22
+                            padding: 0
+                            focusPolicy: Qt.NoFocus
+                            enabled: root.exportFormat === 0
+                            opacity: enabled ? 1.0 : 0.55
+                            font.family: ui.uiFont
+                            font.pixelSize: ui.fontCaption
+                            Material.roundedScale: theme.radius
+                            text: qsTr("Embed redacted config, hook, and script payloads")
+                            checked: root.exportEmbedPayloads
+                            onToggled: {
+                                root.exportEmbedPayloads = checked
+                                root.refreshExportReadiness()
+                            }
+                        }
+                    }
+                }
+
+                // Option B: Portable Setup Bundle (.omakit-bundle.tar.zst)
+                Rectangle {
+                    id: bundleFormatCard
+                    objectName: "exportFormatBundleCard"
+                    Layout.fillWidth: true
+                    implicitHeight: bdlFmtCol.implicitHeight + 20
+                    radius: ui.pillRadius
+                    color: root.exportFormat === 1 ? ui.alpha(theme.accent, ui.pillAlpha) : ui.surfaceColor
+                    border.width: 1
+                    border.color: root.exportFormat === 1 ? ui.alpha(theme.accent, 0.55) : ui.borderColor
+
+                    MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            root.exportFormat = 1
+                            root.refreshExportReadiness()
+                        }
+                    }
+
+                    ColumnLayout {
+                        id: bdlFmtCol
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.top: parent.top
+                        anchors.margins: 10
+                        spacing: 6
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 8
+
+                            Rectangle {
+                                Layout.preferredWidth: 14
+                                Layout.preferredHeight: 14
+                                radius: 7
+                                color: "transparent"
+                                border.width: 2
+                                border.color: root.exportFormat === 1 ? theme.accent : ui.tertiaryText
+
+                                Rectangle {
+                                    anchors.centerIn: parent
+                                    visible: root.exportFormat === 1
+                                    width: 6
+                                    height: 6
+                                    radius: 3
+                                    color: theme.accent
+                                }
+                            }
+
+                            Label {
+                                Layout.fillWidth: true
+                                text: qsTr("Portable Setup Bundle (.omakit-bundle.tar.zst)")
+                                font.pixelSize: ui.fontBody
+                                font.weight: Font.DemiBold
+                                color: theme.foreground
+                            }
+
+                            Label {
+                                font.family: ui.monoFont
+                                font.pixelSize: ui.fontMicro
+                                color: ui.secondaryText
+                                text: ui.formatBytes(exportDialog.rd.estimatedBundleBytes || 0)
+                            }
+                        }
+
+                        Label {
+                            Layout.fillWidth: true
+                            Layout.leftMargin: 22
+                            wrapMode: Text.Wrap
+                            font.pixelSize: ui.fontCaption
+                            color: ui.secondaryText
+                            text: qsTr("Complete archive with manifest, redacted configs, hooks, local plugins & themes, and user fonts for one-step fresh-machine parity.")
+                        }
+                    }
+                }
+            }
+
+            // Readiness Warnings
+            Rectangle {
+                Layout.fillWidth: true
+                visible: exportDialog.rdWarnings.length > 0
+                implicitHeight: expWarnCol.implicitHeight + 14
+                radius: ui.pillRadius
+                color: ui.alpha(ui.yellowColor, ui.pillAlpha)
+                border.width: 1
+                border.color: ui.alpha(ui.yellowColor, 0.4)
+
+                ColumnLayout {
+                    id: expWarnCol
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.margins: 7
+                    spacing: 3
+
+                    Repeater {
+                        model: exportDialog.rdWarnings
+                        delegate: Label {
+                            required property var modelData
+                            Layout.fillWidth: true
+                            wrapMode: Text.Wrap
+                            font.pixelSize: ui.fontCaption
+                            color: theme.foreground
+                            text: "• " + String(modelData)
+                        }
+                    }
+                }
+            }
+
+            // Footer Buttons
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+
+                Item { Layout.fillWidth: true }
+
+                OmakitButton {
+                    text: qsTr("Cancel")
+                    onClicked: exportDialog.close()
+                }
+
+                OmakitButton {
+                    objectName: "exportConfirmBtn"
+                    highlighted: true
+                    text: root.exportFormat === 1 ? qsTr("Export Bundle…") : qsTr("Export JSON…")
+                    onClicked: {
+                        exportDialog.close()
+                        if (root.exportFormat === 1) {
+                            backend.exportBundleDialog(root.exportIncludePersonal, root.exportIncludeMachine)
+                        } else {
+                            backend.exportManifestWithOptionsDialog(
+                                root.exportIncludePersonal,
+                                root.exportIncludeMachine,
+                                root.exportEmbedPayloads
+                            )
+                        }
+                    }
                 }
             }
         }

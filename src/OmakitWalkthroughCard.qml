@@ -167,6 +167,43 @@ Item {
                            ? Math.max(1, backend.walkthroughTotal)
                            : backend.walkthroughIndex
                 }
+
+                // Calm Parity Progress Meter (Imported Mode)
+                RowLayout {
+                    id: wtParityStrip
+                    objectName: "walkthroughParityStrip"
+                    visible: backend.importedMode && Number((backend.paritySummary || ({})).totalPortable || 0) > 0
+                    Layout.fillWidth: true
+                    spacing: 10
+                    readonly property var ps: backend.paritySummary || ({})
+
+                    Label {
+                        Layout.fillWidth: true
+                        elide: Text.ElideRight
+                        font.pixelSize: ui.fontMicro
+                        color: ui.secondaryText
+                        text: qsTr("%1 / %2 portable matched (%3%) · %4 remaining")
+                              .arg(ui.formatNumber(Number(wtParityStrip.ps.matchedPortable || 0)))
+                              .arg(ui.formatNumber(Number(wtParityStrip.ps.totalPortable || 0)))
+                              .arg(ui.formatNumber(Number(wtParityStrip.ps.percentComplete || 0)))
+                              .arg(ui.formatNumber(Number(wtParityStrip.ps.remainingPortable || 0)))
+                    }
+
+                    ProgressBar {
+                        Layout.preferredWidth: 110
+                        from: 0
+                        to: 100
+                        value: Number(wtParityStrip.ps.percentComplete || 0)
+                    }
+
+                    OmakitButton {
+                        visible: Number(wtParityStrip.ps.manualRemaining || 0) > 0
+                        compact: true
+                        implicitHeight: 22
+                        text: qsTr("Manual Checklist (%1)").arg(ui.formatNumber(Number(wtParityStrip.ps.manualRemaining || 0)))
+                        onClicked: backend.exportManualChecklistDialog()
+                    }
+                }
             }
 
             Rectangle {
@@ -379,6 +416,27 @@ Item {
                                         color: parent.sc
                                     }
                                 }
+
+                                // Payload ready pill when item ships embedded/bundle payload files
+                                Rectangle {
+                                    visible: !root.isStack && Boolean(root.cur.hasPayload)
+                                    implicitWidth: wtPayLbl.implicitWidth + 14
+                                    implicitHeight: 24
+                                    radius: ui.pillRadius
+                                    color: ui.alpha(ui.cyanColor, ui.pillAlpha)
+                                    border.width: 1
+                                    border.color: ui.alpha(ui.cyanColor, 0.4)
+
+                                    Label {
+                                        id: wtPayLbl
+                                        anchors.centerIn: parent
+                                        text: Number(root.cur.payloadFileCount || 0) > 0
+                                              ? qsTr("Payload ready (%Ln files)", "", Number(root.cur.payloadFileCount || 0))
+                                              : qsTr("Payload ready")
+                                        font.pixelSize: ui.fontCaption
+                                        color: ui.cyanColor
+                                    }
+                                }
                             }
 
                             Label {
@@ -419,6 +477,100 @@ Item {
                                     font.weight: Font.Medium
                                     color: theme.foreground
                                     text: String(root.cur.plainSummary || "")
+                                }
+                            }
+
+                            // Inline Stack Components (always visible on stack cards, no need to expand Inspect)
+                            Rectangle {
+                                id: wtStackComponentsBox
+                                objectName: "walkthroughStackComponents"
+                                Layout.fillWidth: true
+                                readonly property var comps: (root.cur && root.cur.stackComponents && root.cur.stackComponents.length > 0)
+                                                             ? root.cur.stackComponents
+                                                             : ((root.cur && root.cur.members) ? root.cur.members : [])
+                                visible: root.isStack && comps.length > 0
+                                implicitHeight: wtCompCol.implicitHeight + 16
+                                radius: ui.pillRadius
+                                color: ui.recessedColor
+                                border.width: 1
+                                border.color: ui.borderColor
+
+                                ColumnLayout {
+                                    id: wtCompCol
+                                    anchors.left: parent.left
+                                    anchors.right: parent.right
+                                    anchors.top: parent.top
+                                    anchors.margins: 10
+                                    spacing: 6
+
+                                    Label {
+                                        text: qsTr("Stack Components (%1)")
+                                              .arg(ui.formatNumber(wtStackComponentsBox.comps.length))
+                                        font.pixelSize: ui.fontMicro
+                                        font.weight: Font.DemiBold
+                                        font.capitalization: Font.AllUppercase
+                                        font.letterSpacing: 0.8
+                                        color: ui.secondaryText
+                                    }
+
+                                    Repeater {
+                                        model: wtStackComponentsBox.comps
+                                        delegate: RowLayout {
+                                            id: compRow
+                                            required property var modelData
+                                            readonly property color sc: ui.statusColor(String(modelData.liveStatus || "unknown"), true, false)
+                                            Layout.fillWidth: true
+                                            spacing: 8
+
+                                            Rectangle {
+                                                Layout.preferredWidth: 7
+                                                Layout.preferredHeight: 7
+                                                radius: 4
+                                                color: compRow.sc
+                                            }
+
+                                            ColumnLayout {
+                                                Layout.fillWidth: true
+                                                spacing: 1
+
+                                                RowLayout {
+                                                    Layout.fillWidth: true
+                                                    spacing: 6
+
+                                                    Label {
+                                                        Layout.fillWidth: true
+                                                        elide: Text.ElideRight
+                                                        font.pixelSize: ui.fontCaption
+                                                        font.weight: Font.Medium
+                                                        color: theme.foreground
+                                                        text: String(compRow.modelData.name || compRow.modelData.id || "")
+                                                    }
+
+                                                    Label {
+                                                        font.pixelSize: ui.fontMicro
+                                                        color: ui.tertiaryText
+                                                        text: ui.categoryLabel(String(compRow.modelData.category || ""))
+                                                    }
+
+                                                    Label {
+                                                        font.pixelSize: ui.fontMicro
+                                                        font.weight: Font.Medium
+                                                        color: compRow.sc
+                                                        text: ui.statusLabel(String(compRow.modelData.liveStatus || "unknown"), true, false)
+                                                    }
+                                                }
+
+                                                Label {
+                                                    Layout.fillWidth: true
+                                                    visible: Boolean(compRow.modelData.plainSummary && String(compRow.modelData.plainSummary).length > 0)
+                                                    elide: Text.ElideRight
+                                                    font.pixelSize: ui.fontMicro
+                                                    color: ui.secondaryText
+                                                    text: String(compRow.modelData.plainSummary || "")
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
 
