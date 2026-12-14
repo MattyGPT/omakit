@@ -813,94 +813,112 @@ Item {
                     anchors.right: parent.right
                     spacing: 0
 
-                    // Card Header Bar
-                    RowLayout {
+                    // Card Header Bar (flush-right on wide screens, wraps cleanly at 760px in long locales)
+                    Flow {
+                        id: cmdHeaderFlow
                         Layout.fillWidth: true
                         Layout.margins: 10
                         spacing: 8
 
-                        Label {
-                            text: qsTr("Commands")
-                            font.pixelSize: ui.fontMicro
-                            font.weight: Font.DemiBold
-                            font.capitalization: Font.AllUppercase
-                            font.letterSpacing: 0.8
-                            color: ui.secondaryText
-                        }
+                        RowLayout {
+                            id: cmdHeaderLeft
+                            height: 26
+                            spacing: 8
 
-                        // Segmented Install | Uninstall switcher
-                        Rectangle {
-                            implicitWidth: tabRow.implicitWidth + 4
-                            implicitHeight: 26
-                            radius: ui.pillRadius
-                            color: ui.surfaceColor
-                            border.width: 1
-                            border.color: ui.borderColor
+                            Label {
+                                text: qsTr("Commands")
+                                font.pixelSize: ui.fontMicro
+                                font.weight: Font.DemiBold
+                                font.capitalization: Font.AllUppercase
+                                font.letterSpacing: 0.8
+                                color: ui.secondaryText
+                            }
 
-                            RowLayout {
-                                id: tabRow
-                                anchors.centerIn: parent
-                                spacing: 2
+                            // Segmented Install | Uninstall switcher
+                            Rectangle {
+                                implicitWidth: tabRow.implicitWidth + 4
+                                implicitHeight: 26
+                                radius: ui.pillRadius
+                                color: ui.surfaceColor
+                                border.width: 1
+                                border.color: ui.borderColor
 
-                                Rectangle {
-                                    implicitWidth: instTabLbl.implicitWidth + 14
-                                    implicitHeight: 22
-                                    radius: ui.pillRadius
-                                    color: root.commandTab === 0 ? theme.accent : "transparent"
+                                RowLayout {
+                                    id: tabRow
+                                    anchors.centerIn: parent
+                                    spacing: 2
 
-                                    Label {
-                                        id: instTabLbl
-                                        anchors.centerIn: parent
-                                        text: qsTr("Install")
-                                        font.pixelSize: ui.fontCaption
-                                        font.weight: root.commandTab === 0 ? Font.DemiBold : Font.Normal
-                                        color: root.commandTab === 0 ? theme.accentForeground : ui.secondaryText
+                                    Rectangle {
+                                        implicitWidth: instTabLbl.implicitWidth + 14
+                                        implicitHeight: 22
+                                        radius: ui.pillRadius
+                                        color: root.commandTab === 0 ? theme.accent : "transparent"
+
+                                        Label {
+                                            id: instTabLbl
+                                            anchors.centerIn: parent
+                                            text: qsTr("Install")
+                                            font.pixelSize: ui.fontCaption
+                                            font.weight: root.commandTab === 0 ? Font.DemiBold : Font.Normal
+                                            color: root.commandTab === 0 ? theme.accentForeground : ui.secondaryText
+                                        }
+                                        MouseArea {
+                                            anchors.fill: parent
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: root.commandTab = 0
+                                        }
                                     }
-                                    MouseArea {
-                                        anchors.fill: parent
-                                        cursorShape: Qt.PointingHandCursor
-                                        onClicked: root.commandTab = 0
-                                    }
-                                }
 
-                                Rectangle {
-                                    implicitWidth: uninstTabLbl.implicitWidth + 14
-                                    implicitHeight: 22
-                                    radius: ui.pillRadius
-                                    color: root.commandTab === 1 ? theme.accent : "transparent"
+                                    Rectangle {
+                                        implicitWidth: uninstTabLbl.implicitWidth + 14
+                                        implicitHeight: 22
+                                        radius: ui.pillRadius
+                                        color: root.commandTab === 1 ? theme.accent : "transparent"
 
-                                    Label {
-                                        id: uninstTabLbl
-                                        anchors.centerIn: parent
-                                        text: qsTr("Uninstall / Revert")
-                                        font.pixelSize: ui.fontCaption
-                                        font.weight: root.commandTab === 1 ? Font.DemiBold : Font.Normal
-                                        color: root.commandTab === 1 ? theme.accentForeground : ui.secondaryText
-                                    }
-                                    MouseArea {
-                                        anchors.fill: parent
-                                        cursorShape: Qt.PointingHandCursor
-                                        onClicked: root.commandTab = 1
+                                        Label {
+                                            id: uninstTabLbl
+                                            anchors.centerIn: parent
+                                            text: qsTr("Uninstall / Revert")
+                                            font.pixelSize: ui.fontCaption
+                                            font.weight: root.commandTab === 1 ? Font.DemiBold : Font.Normal
+                                            color: root.commandTab === 1 ? theme.accentForeground : ui.secondaryText
+                                        }
+                                        MouseArea {
+                                            anchors.fill: parent
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: root.commandTab = 1
+                                        }
                                     }
                                 }
                             }
                         }
 
-                        Item { Layout.fillWidth: true }
-
-                        // AUR Terminal hint / launch button
-                        OmakitButton {
-                            visible: root.isAur && root.commandTab === 0
-                            compact: true
-                            text: qsTr("Queue AUR (Terminal)")
-                            onClicked: backend.queueAction(String(root.detail.id), false, "install")
+                        Item {
+                            readonly property real rem: cmdHeaderFlow.width - cmdHeaderLeft.implicitWidth - cmdHeaderRight.implicitWidth - 16
+                            visible: rem > 0
+                            width: Math.max(0, rem)
+                            height: 1
                         }
 
-                        OmakitButton {
-                            visible: root.activeCommands.length > 0
-                            compact: true
-                            text: root.copiedFlash ? qsTr("Copied") : qsTr("Copy")
-                            onClicked: root.copyCommands()
+                        RowLayout {
+                            id: cmdHeaderRight
+                            height: 26
+                            spacing: 6
+
+                            // AUR Terminal hint / launch button
+                            OmakitButton {
+                                visible: root.isAur && root.commandTab === 0
+                                compact: true
+                                text: qsTr("Queue AUR (Terminal)")
+                                onClicked: backend.queueAction(String(root.detail.id), false, "install")
+                            }
+
+                            OmakitButton {
+                                visible: root.activeCommands.length > 0
+                                compact: true
+                                text: root.copiedFlash ? qsTr("Copied") : qsTr("Copy")
+                                onClicked: root.copyCommands()
+                            }
                         }
                     }
 

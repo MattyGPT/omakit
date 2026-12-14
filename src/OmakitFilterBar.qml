@@ -352,7 +352,7 @@ Item {
                 }
                 contentItem: Label {
                     leftPadding: 7
-                    rightPadding: 20
+                    rightPadding: 2
                     text: categoryCombo.displayText
                     font: categoryCombo.font
                     color: theme.foreground
@@ -458,7 +458,7 @@ Item {
                 }
                 contentItem: Label {
                     leftPadding: 7
-                    rightPadding: 20
+                    rightPadding: 2
                     text: sortCombo.displayText
                     font: sortCombo.font
                     color: theme.foreground
