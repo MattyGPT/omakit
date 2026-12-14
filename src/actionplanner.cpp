@@ -2739,19 +2739,23 @@ ActionPlan ActionPlanner::combineAndOptimize(const QList<ActionPlan> &plans, boo
         }
 
         // Deduplicate identical non-package steps (e.g., two plugins both adding `omarchy bar defaults`
-        // or two Hyprland configs both adding `hyprctl reload`).
-        const QString sig =
-            QStringLiteral("%1|%2|%3|%4")
-                .arg(s.manual ? QStringLiteral("M") : QStringLiteral("A"), actionKindToString(s.action), s.program,
-                     s.arguments.join(QChar(0x1f)));
+        // or two Hyprland configs both adding `hyprctl reload`), while preserving distinct payload writes.
+        auto stepSignature = [](const ActionStep &st) -> QString {
+            QStringList payloadTargets;
+            payloadTargets.reserve(st.payloadWrites.size());
+            for (const PayloadWriteOp &op : st.payloadWrites)
+                payloadTargets.append(op.targetPath);
+            return QStringLiteral("%1|%2|%3|%4|%5|%6")
+                .arg(st.manual ? QStringLiteral("M") : QStringLiteral("A"), actionKindToString(st.action), st.program,
+                     st.arguments.join(QChar(0x1f)), st.payloadWrites.isEmpty() ? QString() : st.id,
+                     payloadTargets.join(QChar(0x1f)));
+        };
+
+        const QString sig = stepSignature(s);
         if (!s.manual && seenStepSigs.contains(sig)) {
             // Merge affectedItemIds into the kept step.
             for (ActionStep &kept : unbatched) {
-                const QString keptSig = QStringLiteral("%1|%2|%3|%4")
-                                            .arg(kept.manual ? QStringLiteral("M") : QStringLiteral("A"),
-                                                 actionKindToString(kept.action), kept.program,
-                                                 kept.arguments.join(QChar(0x1f)));
-                if (keptSig == sig) {
+                if (stepSignature(kept) == sig) {
                     for (const QString &aid : s.affectedItemIds)
                         appendUnique(kept.affectedItemIds, aid);
                     for (const QString &bp : s.backupPaths)

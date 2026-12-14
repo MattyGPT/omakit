@@ -837,6 +837,68 @@ private slots:
         QVERIFY(fRm.automated);
         QCOMPARE(fRm.steps.size(), 2);
         QCOMPARE(fRm.steps.at(1).program, QStringLiteral("/usr/bin/fc-cache"));
+
+        // 8. Regression: combineAndOptimize & planStack MUST preserve all distinct payload writes
+        // while still deduplicating identical reload steps (e.g., two hypr configs -> 1 hyprctl reload).
+        omakit::CustomizationItem cfgA;
+        cfgA.id = "config:ghostty/config";
+        cfgA.category = "configs";
+        cfgA.subcategory = "ghostty";
+        cfgA.name = "ghostty: config";
+        cfgA.paths = {"~/.config/ghostty/config"};
+        cfgA.configDiff.content = "font-size = 13\n";
+
+        omakit::CustomizationItem cfgB;
+        cfgB.id = "config:hypr/bindings.lua";
+        cfgB.category = "configs";
+        cfgB.subcategory = "hypr";
+        cfgB.name = "hypr: bindings.lua";
+        cfgB.paths = {"~/.config/hypr/bindings.lua"};
+        cfgB.configDiff.content = "bind = SUPER, T, exec, ghostty\n";
+
+        omakit::CustomizationItem cfgC;
+        cfgC.id = "config:hypr/looknfeel.conf";
+        cfgC.category = "configs";
+        cfgC.subcategory = "hypr";
+        cfgC.name = "hypr: looknfeel.conf";
+        cfgC.paths = {"~/.config/hypr/looknfeel.conf"};
+        cfgC.configDiff.content = "general { gaps_in = 4 }\n";
+
+        omakit::ManifestDocument stackDoc;
+        stackDoc.items = {cfgA, cfgB, cfgC};
+        omakit::CompositeStack kit;
+        kit.id = "stack:dev-terminal-kit";
+        kit.name = "Dev Terminal Kit";
+        kit.memberIds = {cfgA.id, cfgB.id, cfgC.id};
+        stackDoc.stacks = {kit};
+
+        const auto stackPlan = planner.planStack(kit, omakit::ActionKind::Install, live, stackDoc);
+        QVERIFY(stackPlan.automated);
+        int payloadSteps = 0;
+        int hyprReloads = 0;
+        QStringList payloadItemIds;
+        for (const auto &st : stackPlan.steps) {
+            if (!st.payloadWrites.isEmpty()) {
+                ++payloadSteps;
+                payloadItemIds.append(st.itemId);
+            }
+            if (st.program == paths.hyprctlBin && st.arguments == QStringList{"reload"})
+                ++hyprReloads;
+        }
+        QCOMPARE(payloadSteps, 3);
+        QVERIFY(payloadItemIds.contains(cfgA.id));
+        QVERIFY(payloadItemIds.contains(cfgB.id));
+        QVERIFY(payloadItemIds.contains(cfgC.id));
+        QCOMPARE(hyprReloads, 1);
+
+        // Duplicate payload plan for the same item still deduplicates cleanly
+        const auto pA = planner.planItem(cfgA, omakit::ActionKind::Install, live, stackDoc);
+        const auto dupCombined = planner.combineAndOptimize({pA, pA});
+        int dupPayloadSteps = 0;
+        for (const auto &st : dupCombined.steps)
+            if (!st.payloadWrites.isEmpty())
+                ++dupPayloadSteps;
+        QCOMPARE(dupPayloadSteps, 1);
     }
 };
 

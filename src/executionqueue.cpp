@@ -374,7 +374,8 @@ void ExecutionQueue::enqueueStep(const ActionStep &step) {
             continue;
         if (existing.step.action == step.action && existing.step.manual == step.manual
             && existing.step.program == step.program && existing.step.arguments == step.arguments
-            && existing.step.itemId == step.itemId) {
+            && existing.step.itemId == step.itemId
+            && (step.payloadWrites.isEmpty() || existing.step.id == step.id)) {
             return;
         }
     }
