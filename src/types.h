@@ -8,10 +8,16 @@
 #include <QHash>
 #include <QJsonObject>
 #include <QList>
+#include <QLocale>
 #include <QSet>
 #include <QString>
 #include <QStringList>
+#include <QTimeZone>
 #include <QVariantMap>
+
+#ifndef OMAKIT_VERSION
+#define OMAKIT_VERSION "0.2.0"
+#endif
 
 namespace omakit {
 
@@ -45,6 +51,18 @@ enum class JobStatus {
     Failed,
     Cancelled,
     Skipped,
+};
+
+enum class SortMode {
+    MachineModified,
+    MachineAdded,
+    ManifestUpdated,
+    ManifestOrder,
+    Status,
+    Category,
+    Name,
+    Risk,
+    Source,
 };
 
 inline QString portabilityToString(Portability p) {
@@ -114,6 +132,111 @@ inline QString jobStatusToString(JobStatus s) {
     case JobStatus::Skipped: return QStringLiteral("skipped");
     }
     return QStringLiteral("queued");
+}
+
+inline QString sortModeToString(SortMode m) {
+    switch (m) {
+    case SortMode::MachineModified: return QStringLiteral("machine_modified");
+    case SortMode::MachineAdded: return QStringLiteral("machine_added");
+    case SortMode::ManifestUpdated: return QStringLiteral("manifest_updated");
+    case SortMode::ManifestOrder: return QStringLiteral("manifest_order");
+    case SortMode::Status: return QStringLiteral("status");
+    case SortMode::Category: return QStringLiteral("category");
+    case SortMode::Name: return QStringLiteral("name");
+    case SortMode::Risk: return QStringLiteral("risk");
+    case SortMode::Source: return QStringLiteral("source");
+    }
+    return QStringLiteral("machine_modified");
+}
+
+inline SortMode sortModeFromString(const QString &s, SortMode fallback = SortMode::MachineModified) {
+    const QString low = s.trimmed().toLower();
+    if (low == QLatin1String("machine_modified") || low == QLatin1String("modified"))
+        return SortMode::MachineModified;
+    if (low == QLatin1String("machine_added") || low == QLatin1String("added") || low == QLatin1String("installed"))
+        return SortMode::MachineAdded;
+    if (low == QLatin1String("manifest_updated") || low == QLatin1String("manifest_modified"))
+        return SortMode::ManifestUpdated;
+    if (low == QLatin1String("manifest_order") || low == QLatin1String("order") || low == QLatin1String("default"))
+        return SortMode::ManifestOrder;
+    if (low == QLatin1String("status") || low == QLatin1String("drift"))
+        return SortMode::Status;
+    if (low == QLatin1String("category"))
+        return SortMode::Category;
+    if (low == QLatin1String("name"))
+        return SortMode::Name;
+    if (low == QLatin1String("risk") || low == QLatin1String("safety"))
+        return SortMode::Risk;
+    if (low == QLatin1String("source") || low == QLatin1String("origin"))
+        return SortMode::Source;
+    return fallback;
+}
+
+inline bool sortModeIsChronological(SortMode m) {
+    return m == SortMode::MachineModified || m == SortMode::MachineAdded || m == SortMode::ManifestUpdated;
+}
+
+inline bool sortModeDefaultDescending(SortMode m) {
+    return sortModeIsChronological(m);
+}
+
+inline bool sortModeSupportsGrouping(SortMode m) {
+    return sortModeIsChronological(m) || m == SortMode::Status || m == SortMode::Category
+        || m == SortMode::Risk || m == SortMode::Source;
+}
+
+inline QDateTime parseIsoTimestamp(const QString &raw) {
+    const QString s = raw.trimmed();
+    if (s.isEmpty() || s == QLatin1String("unknown"))
+        return {};
+
+    // Standard ISO-8601 (with or without milliseconds / timezone)
+    QDateTime dt = QDateTime::fromString(s, Qt::ISODateWithMs);
+    if (!dt.isValid())
+        dt = QDateTime::fromString(s, Qt::ISODate);
+    if (dt.isValid())
+        return dt.toUTC();
+
+    // Pacman log style without colon in offset: 2026-12-13T08:33:56-0500
+    if (s.size() >= 24 && (s.at(19) == QLatin1Char('+') || s.at(19) == QLatin1Char('-')) && s.at(22) != QLatin1Char(':')) {
+        QString withColon = s;
+        withColon.insert(22, QLatin1Char(':'));
+        dt = QDateTime::fromString(withColon, Qt::ISODate);
+        if (dt.isValid())
+            return dt.toUTC();
+    }
+
+    // Date-only YYYY-MM-DD (e.g. demo-manifest details.install_date)
+    if (s.size() == 10 && s.at(4) == QLatin1Char('-') && s.at(7) == QLatin1Char('-')) {
+        const QDate d = QDate::fromString(s, Qt::ISODate);
+        if (d.isValid())
+            return QDateTime(d, QTime(0, 0, 0), QTimeZone::utc());
+    }
+
+    // C-locale pacman -Qi Install Date fallback: "Fri Dec 11 08:03:10 2026"
+    const QLocale cLoc(QLocale::C);
+    const QString simplified = s.simplified();
+    dt = cLoc.toDateTime(simplified, QStringLiteral("ddd MMM d HH:mm:ss yyyy"));
+    if (!dt.isValid())
+        dt = cLoc.toDateTime(simplified, QStringLiteral("ddd dd MMM yyyy hh:mm:ss AP"));
+    if (dt.isValid()) {
+        dt.setTimeZone(QTimeZone::systemTimeZone());
+        return dt.toUTC();
+    }
+
+    // Numeric Unix epoch seconds fallback
+    bool ok = false;
+    const qint64 secs = s.toLongLong(&ok);
+    if (ok && secs > 946684800) // after 2000-01-01
+        return QDateTime::fromSecsSinceEpoch(secs, QTimeZone::utc());
+
+    return {};
+}
+
+inline QString formatIsoTimestamp(const QDateTime &dt) {
+    if (!dt.isValid())
+        return {};
+    return dt.toUTC().toString(Qt::ISODate);
 }
 
 // Injectable filesystem paths & tool binaries so all components can run in
@@ -248,7 +371,47 @@ struct CustomizationItem {
     QStringList stackIds;
     ConfigDiffInfo configDiff;
     QVariantMap details;
+
+    // 0-based order in source manifest or scan output (for ManifestOrder sort).
+    int manifestIndex = -1;
+
+    // Dual-timestamp & provenance model (Manifest Schema v1.2; backward-compatible with v1.0/v1.1).
+    QDateTime machineCreatedAt;      // UTC: first installed/created on this machine
+    QDateTime machineModifiedAt;     // UTC: most recently changed/upgraded on this machine
+    QString machineTimestampSource;  // pacman_log_install | pacman_log_upgrade | pacman_log_remove | pacman_db | file_mtime | file_btime | git_head_mtime | git_dirty_mtime | systemd_wants_symlink | mise_install_dir | unknown
+    QDateTime manifestAddedAt;       // UTC: when first recorded in the manifest
+    QDateTime manifestUpdatedAt;     // UTC: when last updated in the manifest
+    QDateTime upstreamCommitAt;      // UTC: upstream git HEAD commit timestamp (plugins/themes)
+    QString driftDirection;          // machine_newer | manifest_newer | in_sync | only_machine | only_manifest | ""
 };
+
+inline bool hasHighRiskWarning(const CustomizationItem &item) {
+    if (!item.localModifications.isEmpty())
+        return true;
+    if (item.source.type == QLatin1String("etc-fstab") || item.source.type == QLatin1String("etc-file")
+        || item.id.startsWith(QLatin1String("fstab:")) || item.id.startsWith(QLatin1String("etc:"))) {
+        return true;
+    }
+    if (item.liveStatus == LiveStatus::RemovedFromStock)
+        return true;
+    for (const QString &w : item.warnings) {
+        const QString low = w.toLower();
+        if (low == QLatin1String("requires administrator privileges"))
+            continue;
+        if (low.contains(QLatin1String("blocked")) || low.contains(QLatin1String("active bar"))
+            || low.contains(QLatin1String("active theme")) || low.contains(QLatin1String("local git edits"))
+            || low.contains(QLatin1String("local modifications")) || low.contains(QLatin1String("manual action only"))
+            || low.contains(QLatin1String("no upstream")) || low.contains(QLatin1String("shared across"))
+            || low.contains(QLatin1String("cascade")) || low.contains(QLatin1String("breaks dependency"))
+            || low.contains(QLatin1String("external installer")) || low.contains(QLatin1String("hyprland session"))
+            || low.contains(QLatin1String("desktop portal")) || low.contains(QLatin1String("large local model"))
+            || low.contains(QLatin1String("stops automatic")) || low.contains(QLatin1String("never blindly"))
+            || low.contains(QLatin1String("pacman.conf")) || low.contains(QLatin1String("resets bar layout"))) {
+            return true;
+        }
+    }
+    return false;
+}
 
 struct CompositeStack {
     QString id;
@@ -265,11 +428,17 @@ struct CompositeStack {
     int installedMemberCount = 0;
     int totalMemberCount = 0;
     bool active = false;
+
+    int manifestIndex = -1;
+    QDateTime earliestMachineCreatedAt;
+    QDateTime latestMachineModifiedAt;
+    QDateTime latestManifestUpdatedAt;
+    QString driftDirection;
 };
 
 struct ManifestDocument {
-    QString schemaVersion = QStringLiteral("1.1");
-    QString generatorVersion = QStringLiteral("0.1.0");
+    QString schemaVersion = QStringLiteral("1.2");
+    QString generatorVersion = QStringLiteral(OMAKIT_VERSION);
     QString generatedAt;
     QString semanticHash;
     QString sourcePath;
@@ -300,6 +469,12 @@ struct ScanSnapshot {
     QHash<QString, QString> miseTools; // tool -> requested/installed version
     QString omarchyChannel;
     QHash<QString, CustomizationItem> liveItemsById;
+
+    // Live pacman timestamp caches populated in a single pass for fast reconciliation.
+    QHash<QString, QDateTime> pacmanFirstInstalled;
+    QHash<QString, QDateTime> pacmanLastModified;
+    QHash<QString, QDateTime> pacmanLastRemoved;
+    QHash<QString, QString> pacmanTimestampSource;
 };
 
 struct ActionStep {

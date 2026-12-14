@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <cmath>
 #include <exception>
+#include <sys/stat.h>
 #include <vector>
 
 namespace omakit {
@@ -112,6 +113,9 @@ CmdResult runCommand(const QString &program, const QStringList &args, const Syst
         proc.setWorkingDirectory(cwd);
 
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    // Force C locale so pacman -Qi, git, systemctl, etc. emit stable English keys and dates.
+    env.insert(QStringLiteral("LC_ALL"), QStringLiteral("C"));
+    env.insert(QStringLiteral("LANG"), QStringLiteral("C"));
     if (!paths.homeDir.isEmpty()) {
         env.insert(QStringLiteral("HOME"), paths.homeDir);
         env.insert(QStringLiteral("XDG_CONFIG_HOME"), paths.homeDir + QStringLiteral("/.config"));
@@ -549,27 +553,196 @@ QSet<QString> readPkgListFile(const QString &path) {
     return pkgs;
 }
 
-QSet<QString> parseIsoBootstrapPkgs(const QString &pacmanLogPath) {
-    QSet<QString> isoPkgs;
-    QFile file(pacmanLogPath);
-    if (!file.open(QIODevice::ReadOnly))
-        return isoPkgs;
-    static const QRegularExpression runningRe(QStringLiteral("Running '([^']+)'"));
-    while (!file.atEnd()) {
-        const QString line = QString::fromUtf8(file.readLine());
-        if (!line.contains(QLatin1String(" -r /mnt ")) || !line.contains(QLatin1String("[PACMAN] Running")))
-            continue;
-        const QRegularExpressionMatch m = runningRe.match(line);
-        if (!m.hasMatch())
-            continue;
-        const QStringList toks = m.captured(1).split(QLatin1Char(' '), Qt::SkipEmptyParts);
-        for (int i = 1; i < toks.size(); ++i) {
-            const QString &tok = toks.at(i);
-            if (!tok.startsWith(QLatin1Char('-')) && !tok.startsWith(QLatin1Char('/')))
-                isoPkgs.insert(tok);
+struct FileTimes {
+    QDateTime created;
+    QDateTime modified;
+    QString source;
+};
+
+FileTimes statPathTimes(const QString &path, bool followSymlink = true,
+                        const QString &sourceTag = QStringLiteral("file_mtime")) {
+    FileTimes ft;
+    if (path.isEmpty())
+        return ft;
+    if (!followSymlink) {
+        struct stat st {};
+        if (::lstat(QFile::encodeName(path).constData(), &st) == 0) {
+            if (st.st_mtim.tv_sec > 0) {
+                ft.modified = QDateTime::fromSecsSinceEpoch(st.st_mtim.tv_sec, QTimeZone::utc());
+                ft.source = sourceTag;
+            }
+            if (st.st_ctim.tv_sec > 0)
+                ft.created = QDateTime::fromSecsSinceEpoch(st.st_ctim.tv_sec, QTimeZone::utc());
+            if (!ft.created.isValid() || (ft.modified.isValid() && ft.created > ft.modified))
+                ft.created = ft.modified;
+            return ft;
         }
     }
-    return isoPkgs;
+    const QFileInfo fi(path);
+    if (!fi.exists() && !fi.isSymLink())
+        return ft;
+    if (fi.lastModified().isValid()) {
+        ft.modified = fi.lastModified().toUTC();
+        ft.source = sourceTag;
+    }
+    if (fi.birthTime().isValid())
+        ft.created = fi.birthTime().toUTC();
+    else
+        ft.created = ft.modified;
+    return ft;
+}
+
+FileTimes statDirTreeLatest(const QString &dirPath, const QString &sourceTag = QStringLiteral("file_mtime")) {
+    FileTimes ft = statPathTimes(dirPath, true, sourceTag);
+    if (!QFileInfo(dirPath).isDir())
+        return ft;
+    QDateTime latest = ft.modified;
+    int scanned = 0;
+    QDirIterator it(dirPath, QDir::Files, QDirIterator::Subdirectories);
+    while (it.hasNext() && scanned < 256) {
+        const QString f = it.next();
+        if (f.contains(QLatin1String("/.git/")) || f.contains(QLatin1String(".bak")))
+            continue;
+        ++scanned;
+        const QDateTime lm = QFileInfo(f).lastModified().toUTC();
+        if (lm.isValid() && (!latest.isValid() || lm > latest))
+            latest = lm;
+    }
+    if (latest.isValid()) {
+        ft.modified = latest;
+        ft.source = sourceTag;
+        if (!ft.created.isValid())
+            ft.created = latest;
+    }
+    return ft;
+}
+
+QDateTime findSystemdWantsMtime(const QString &unitDir, const QString &unitName) {
+    QDateTime best;
+    const QDir dir(unitDir);
+    if (!dir.exists())
+        return best;
+    for (const QFileInfo &sub : dir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot)) {
+        if (!sub.fileName().endsWith(QLatin1String(".wants")) && !sub.fileName().endsWith(QLatin1String(".requires")))
+            continue;
+        const QString linkPath = sub.absoluteFilePath() + QLatin1Char('/') + unitName;
+        struct stat st {};
+        if (::lstat(QFile::encodeName(linkPath).constData(), &st) == 0 && st.st_mtim.tv_sec > 0) {
+            const QDateTime dt = QDateTime::fromSecsSinceEpoch(st.st_mtim.tv_sec, QTimeZone::utc());
+            if (!best.isValid() || dt > best)
+                best = dt;
+        }
+    }
+    return best;
+}
+
+struct PacmanLogData {
+    QString firstLineDate;
+    QSet<QString> isoBootstrap;
+    QHash<QString, QDateTime> firstInstalled;
+    QHash<QString, QDateTime> lastModified;
+    QHash<QString, QDateTime> lastRemoved;
+    QHash<QString, QString> timestampSource;
+};
+
+PacmanLogData parsePacmanLog(const QString &pacmanLogPath) {
+    PacmanLogData data;
+    QFile file(pacmanLogPath);
+    if (!file.open(QIODevice::ReadOnly))
+        return data;
+
+    static const QRegularExpression runningRe(QStringLiteral("Running '([^']+)'"));
+    static const QRegularExpression alpmRe(
+        QStringLiteral("^\\[([^\\]]+)\\] \\[ALPM\\] (installed|upgraded|removed) ([A-Za-z0-9@._+-]+) "));
+    static const QRegularExpression firstDateRe(QStringLiteral("^\\[(\\d{4}-\\d{2}-\\d{2})T"));
+
+    bool firstLine = true;
+    while (!file.atEnd()) {
+        const QString line = QString::fromUtf8(file.readLine());
+        if (firstLine) {
+            firstLine = false;
+            const auto dm = firstDateRe.match(line);
+            if (dm.hasMatch())
+                data.firstLineDate = dm.captured(1);
+        }
+
+        if (line.contains(QLatin1String(" -r /mnt ")) && line.contains(QLatin1String("[PACMAN] Running"))) {
+            const QRegularExpressionMatch m = runningRe.match(line);
+            if (m.hasMatch()) {
+                const QStringList toks = m.captured(1).split(QLatin1Char(' '), Qt::SkipEmptyParts);
+                for (int i = 1; i < toks.size(); ++i) {
+                    const QString &tok = toks.at(i);
+                    if (!tok.startsWith(QLatin1Char('-')) && !tok.startsWith(QLatin1Char('/')))
+                        data.isoBootstrap.insert(tok);
+                }
+            }
+            continue;
+        }
+
+        if (!line.contains(QLatin1String("[ALPM] ")))
+            continue;
+        const auto m = alpmRe.match(line);
+        if (!m.hasMatch())
+            continue;
+        const QDateTime dt = parseIsoTimestamp(m.captured(1));
+        if (!dt.isValid())
+            continue;
+        const QString verb = m.captured(2);
+        const QString pkg = m.captured(3);
+        if (verb == QLatin1String("installed")) {
+            if (!data.firstInstalled.contains(pkg))
+                data.firstInstalled.insert(pkg, dt);
+            data.lastModified.insert(pkg, dt);
+            data.timestampSource.insert(pkg, QStringLiteral("pacman_log_install"));
+        } else if (verb == QLatin1String("upgraded")) {
+            if (!data.firstInstalled.contains(pkg))
+                data.firstInstalled.insert(pkg, dt);
+            data.lastModified.insert(pkg, dt);
+            data.timestampSource.insert(pkg, QStringLiteral("pacman_log_upgrade"));
+        } else if (verb == QLatin1String("removed")) {
+            data.lastRemoved.insert(pkg, dt);
+        }
+    }
+    return data;
+}
+
+QHash<QString, QDateTime> parseAlpmLocalDbDates(const QString &alpmLocalDir) {
+    QHash<QString, QDateTime> dates;
+    const QDir dir(alpmLocalDir);
+    if (!dir.exists())
+        return dates;
+    for (const QFileInfo &entry : dir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot)) {
+        QFile f(entry.absoluteFilePath() + QStringLiteral("/desc"));
+        if (!f.open(QIODevice::ReadOnly))
+            continue;
+        QString name;
+        qint64 installEpoch = 0;
+        QString section;
+        while (!f.atEnd()) {
+            const QString line = QString::fromUtf8(f.readLine()).trimmed();
+            if (line.isEmpty()) {
+                section.clear();
+                continue;
+            }
+            if (line.startsWith(QLatin1Char('%')) && line.endsWith(QLatin1Char('%'))) {
+                section = line;
+                continue;
+            }
+            if (section == QLatin1String("%NAME%") && name.isEmpty()) {
+                name = line;
+            } else if (section == QLatin1String("%INSTALLDATE%") && installEpoch == 0) {
+                bool ok = false;
+                const qint64 v = line.toLongLong(&ok);
+                if (ok && v > 0)
+                    installEpoch = v;
+            }
+            if (!name.isEmpty() && installEpoch > 0)
+                break;
+        }
+        if (!name.isEmpty() && installEpoch > 0)
+            dates.insert(name, QDateTime::fromSecsSinceEpoch(installEpoch, QTimeZone::utc()));
+    }
+    return dates;
 }
 
 struct GitInfo {
@@ -578,6 +751,10 @@ struct GitInfo {
     QString commit;
     bool dirty = false;
     QStringList modifiedFiles;
+    QDateTime upstreamCommitAt;
+    QDateTime machineModifiedAt;
+    QDateTime machineCreatedAt;
+    QString machineTimestampSource;
 };
 
 GitInfo inspectGitRepo(const QString &dirPath, const SystemPaths &paths) {
@@ -594,17 +771,61 @@ GitInfo inspectGitRepo(const QString &dirPath, const SystemPaths &paths) {
                               QStringLiteral("HEAD")},
                              paths, 5000)
                       .stdoutText;
+    const QString commitIso = runCommand(paths.gitBin,
+                                         {QStringLiteral("-C"), dirPath, QStringLiteral("log"), QStringLiteral("-1"),
+                                          QStringLiteral("--format=%cI")},
+                                         paths, 5000)
+                                  .stdoutText;
+    info.upstreamCommitAt = parseIsoTimestamp(commitIso);
+
     const QString statusOut = runCommand(paths.gitBin,
                                          {QStringLiteral("-C"), dirPath, QStringLiteral("status"),
                                           QStringLiteral("--porcelain")},
                                          paths, 5000)
                                   .stdoutText;
+    QDateTime latestDirty;
     for (const QString &rawLine : statusOut.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
         const QString s = rawLine.trimmed();
-        if (!s.isEmpty() && !s.contains(QLatin1String(".bak")))
+        if (!s.isEmpty() && !s.contains(QLatin1String(".bak"))) {
             info.modifiedFiles.append(s);
+            const QString relFile = rawLine.size() > 3 ? rawLine.mid(3).trimmed() : QString();
+            if (!relFile.isEmpty()) {
+                const QFileInfo dfi(dirPath + QLatin1Char('/') + relFile);
+                if (dfi.exists() && dfi.lastModified().isValid()) {
+                    const QDateTime dt = dfi.lastModified().toUTC();
+                    if (!latestDirty.isValid() || dt > latestDirty)
+                        latestDirty = dt;
+                }
+            }
+        }
     }
     info.dirty = !info.modifiedFiles.isEmpty();
+
+    const FileTimes dirFt = statPathTimes(dirPath, true, QStringLiteral("git_head_mtime"));
+    info.machineCreatedAt = dirFt.created;
+    QDateTime headMtime;
+    for (const QString &cand : {dirPath + QStringLiteral("/.git/FETCH_HEAD"),
+                                dirPath + QStringLiteral("/.git/HEAD"),
+                                dirPath + QStringLiteral("/.git/index")}) {
+        const QFileInfo cfi(cand);
+        if (cfi.exists() && cfi.lastModified().isValid()) {
+            const QDateTime dt = cfi.lastModified().toUTC();
+            if (!headMtime.isValid() || dt > headMtime)
+                headMtime = dt;
+        }
+    }
+    if (!headMtime.isValid())
+        headMtime = dirFt.modified;
+
+    if (latestDirty.isValid() && (!headMtime.isValid() || latestDirty >= headMtime)) {
+        info.machineModifiedAt = latestDirty;
+        info.machineTimestampSource = QStringLiteral("git_dirty_mtime");
+    } else if (headMtime.isValid()) {
+        info.machineModifiedAt = headMtime;
+        info.machineTimestampSource = QStringLiteral("git_head_mtime");
+    }
+    if (!info.machineCreatedAt.isValid())
+        info.machineCreatedAt = info.machineModifiedAt;
     return info;
 }
 
@@ -751,6 +972,8 @@ ScanSnapshot SystemScanner::scanNow(const SystemPaths &paths) {
     const QString sysRoot = isHostSystem ? QString() : QFileInfo(paths.etcDir).absolutePath();
     const QString pacmanLogPath =
         isHostSystem ? QStringLiteral("/var/log/pacman.log") : (sysRoot + QStringLiteral("/var/log/pacman.log"));
+    const QString alpmLocalDir = isHostSystem ? QStringLiteral("/var/lib/pacman/local")
+                                              : (sysRoot + QStringLiteral("/var/lib/pacman/local"));
     const QString optDirPath = isHostSystem ? QStringLiteral("/opt") : (sysRoot + QStringLiteral("/opt"));
     const QString usrLocalBinPath =
         isHostSystem ? QStringLiteral("/usr/local/bin") : (sysRoot + QStringLiteral("/usr/local/bin"));
@@ -759,9 +982,24 @@ ScanSnapshot SystemScanner::scanNow(const SystemPaths &paths) {
     QJsonObject rawSections;
 
     ManifestDocument &doc = snap.manifest;
-    doc.schemaVersion = QStringLiteral("1.1");
-    doc.generatorVersion = QStringLiteral("0.1.0");
-    doc.generatedAt = QDateTime::currentDateTime().toString(Qt::ISODate);
+    doc.schemaVersion = QStringLiteral("1.2");
+    doc.generatorVersion = QStringLiteral(OMAKIT_VERSION);
+    doc.generatedAt = QDateTime::currentDateTimeUtc().toString(Qt::ISODate);
+
+    const PacmanLogData pacmanLog = parsePacmanLog(pacmanLogPath);
+    const QHash<QString, QDateTime> alpmDbDates = parseAlpmLocalDbDates(alpmLocalDir);
+    snap.pacmanFirstInstalled = pacmanLog.firstInstalled;
+    snap.pacmanLastModified = pacmanLog.lastModified;
+    snap.pacmanLastRemoved = pacmanLog.lastRemoved;
+    snap.pacmanTimestampSource = pacmanLog.timestampSource;
+    for (auto it = alpmDbDates.constBegin(); it != alpmDbDates.constEnd(); ++it) {
+        if (!snap.pacmanLastModified.contains(it.key())) {
+            snap.pacmanLastModified.insert(it.key(), it.value());
+            snap.pacmanTimestampSource.insert(it.key(), QStringLiteral("pacman_db"));
+        }
+        if (!snap.pacmanFirstInstalled.contains(it.key()))
+            snap.pacmanFirstInstalled.insert(it.key(), it.value());
+    }
 
     // -----------------------------------------------------------------------
     // 1. Machine & Omarchy Baseline Metadata
@@ -870,17 +1108,7 @@ ScanSnapshot SystemScanner::scanNow(const SystemPaths &paths) {
                                 : QStringLiteral("unknown");
     }
 
-    m.installDate = QStringLiteral("unknown");
-    {
-        QFile plog(pacmanLogPath);
-        if (plog.open(QIODevice::ReadOnly)) {
-            const QString firstLine = QString::fromUtf8(plog.readLine());
-            static const QRegularExpression dateRe(QStringLiteral("^\\[(\\d{4}-\\d{2}-\\d{2})T"));
-            const auto dm = dateRe.match(firstLine);
-            if (dm.hasMatch())
-                m.installDate = dm.captured(1);
-        }
-    }
+    m.installDate = !pacmanLog.firstLineDate.isEmpty() ? pacmanLog.firstLineDate : QStringLiteral("unknown");
 
     if (m.omarchyChannel != QLatin1String("stable") && m.omarchyChannel != QLatin1String("unknown")) {
         const QString chSlug = snap.omarchyChannel;
@@ -916,6 +1144,10 @@ ScanSnapshot SystemScanner::scanNow(const SystemPaths &paths) {
         item.backupPaths = {QStringLiteral("/etc/pacman.conf")};
         item.warnings = {QStringLiteral("Requires administrator privileges"),
                          QStringLiteral("Modifies /etc/pacman.conf repository channel")};
+        const FileTimes ft = statPathTimes(paths.etcDir + QStringLiteral("/pacman.conf"));
+        item.machineCreatedAt = ft.created;
+        item.machineModifiedAt = ft.modified;
+        item.machineTimestampSource = ft.source;
         doc.items.append(item);
     }
 
@@ -1125,6 +1357,17 @@ ScanSnapshot SystemScanner::scanNow(const SystemPaths &paths) {
          {QStringLiteral("~/.local/state/omarchy/current/theme.name")},
          !themeName.isEmpty() && themeName.compare(QLatin1String("unknown"), Qt::CaseInsensitive) != 0
              && themeSlug != QLatin1String("tokyo-night")},
+        {QStringLiteral("font"),
+         font,
+         QStringLiteral("JetBrainsMono Nerd Font"),
+         QStringLiteral("System Font"),
+         {QStringLiteral("omarchy font set ") + shellPathTilde(font)},
+         {true, QStringLiteral("command"), {QStringLiteral("omarchy font set 'JetBrainsMono Nerd Font'")}, false,
+          QStringLiteral("Restores stock Omarchy monospace font (JetBrainsMono Nerd Font)."), {}},
+         {QStringLiteral("~/.config/fontconfig/fonts.conf")},
+         !font.isEmpty() && font.compare(QLatin1String("unknown"), Qt::CaseInsensitive) != 0
+             && font.compare(QLatin1String("JetBrainsMono Nerd Font"), Qt::CaseInsensitive) != 0
+             && font.compare(QLatin1String("JetBrainsMono NF"), Qt::CaseInsensitive) != 0},
     };
 
     for (const DefaultRow &dr : defaultRows) {
@@ -1144,6 +1387,12 @@ ScanSnapshot SystemScanner::scanNow(const SystemPaths &paths) {
         item.uninstall = dr.uninstall;
         item.checkInstalled = {QStringLiteral("omarchy_default"), dr.key, dr.cur};
         item.backupPaths = dr.backupPaths;
+        if (!dr.backupPaths.isEmpty()) {
+            const FileTimes ft = statPathTimes(paths.expandHome(dr.backupPaths.constFirst()));
+            item.machineCreatedAt = ft.created;
+            item.machineModifiedAt = ft.modified;
+            item.machineTimestampSource = ft.source;
+        }
         doc.items.append(item);
     }
 
@@ -1176,6 +1425,10 @@ ScanSnapshot SystemScanner::scanNow(const SystemPaths &paths) {
         item.paths = {scalePath};
         item.backupPaths = {scalePath};
         item.warnings = {QStringLiteral("Hardware/machine-specific display scaling override")};
+        const FileTimes ft = statPathTimes(paths.expandHome(scalePath));
+        item.machineCreatedAt = ft.created;
+        item.machineModifiedAt = ft.modified;
+        item.machineTimestampSource = ft.source;
         doc.items.append(item);
     }
 
@@ -1189,7 +1442,7 @@ ScanSnapshot SystemScanner::scanNow(const SystemPaths &paths) {
         readPkgListFile(paths.omarchyShareDir + QStringLiteral("/install/omarchy-base.packages"));
     const QSet<QString> stockOther =
         readPkgListFile(paths.omarchyShareDir + QStringLiteral("/install/omarchy-other.packages"));
-    const QSet<QString> isoBootstrap = parseIsoBootstrapPkgs(pacmanLogPath);
+    const QSet<QString> &isoBootstrap = pacmanLog.isoBootstrap;
 
     QSet<QString> explicitRepo;
     {
@@ -1378,6 +1631,28 @@ ScanSnapshot SystemScanner::scanNow(const SystemPaths &paths) {
         if (!pm.installDate.isEmpty())
             item.details.insert(QStringLiteral("install_date"), pm.installDate);
 
+        // Populate live package timestamps: prefer single-pass pacman.log (distinguishes
+        // first install vs last upgrade), falling back to ALPM local DB epoch, then pacman -Qi.
+        if (snap.pacmanFirstInstalled.contains(pkg))
+            item.machineCreatedAt = snap.pacmanFirstInstalled.value(pkg);
+        if (snap.pacmanLastModified.contains(pkg)) {
+            item.machineModifiedAt = snap.pacmanLastModified.value(pkg);
+            item.machineTimestampSource = snap.pacmanTimestampSource.value(pkg, QStringLiteral("pacman_db"));
+        } else if (!pm.installDate.isEmpty()) {
+            const QDateTime qiDt = parseIsoTimestamp(pm.installDate);
+            if (qiDt.isValid()) {
+                item.machineModifiedAt = qiDt;
+                if (!item.machineCreatedAt.isValid())
+                    item.machineCreatedAt = qiDt;
+                item.machineTimestampSource = QStringLiteral("pacman_db");
+                snap.pacmanLastModified.insert(pkg, qiDt);
+                snap.pacmanFirstInstalled.insert(pkg, qiDt);
+                snap.pacmanTimestampSource.insert(pkg, QStringLiteral("pacman_db"));
+            }
+        }
+        if (!item.machineCreatedAt.isValid())
+            item.machineCreatedAt = item.machineModifiedAt;
+
         if (isLegacyIso)
             legacyItems.append(item);
         else if (isForeign)
@@ -1414,6 +1689,11 @@ ScanSnapshot SystemScanner::scanNow(const SystemPaths &paths) {
         item.checkInstalled = {QStringLiteral("pacman_pkg"), pkg, QStringLiteral("absent")};
         item.warnings = {QStringLiteral("Requires administrator privileges"),
                          QStringLiteral("Stock Omarchy base package — reverting restores Omarchy default")};
+        if (snap.pacmanLastRemoved.contains(pkg)) {
+            item.machineModifiedAt = snap.pacmanLastRemoved.value(pkg);
+            item.machineCreatedAt = item.machineModifiedAt;
+            item.machineTimestampSource = QStringLiteral("pacman_log_remove");
+        }
         doc.items.append(item);
     }
 
@@ -1474,6 +1754,10 @@ ScanSnapshot SystemScanner::scanNow(const SystemPaths &paths) {
                 item.paths = {canonicalOptPath};
                 item.warnings = {QStringLiteral("Requires administrator privileges"),
                                  QStringLiteral("External /opt install — manual action only; never blindly delete /opt")};
+                const FileTimes ft = statPathTimes(fi.absoluteFilePath());
+                item.machineCreatedAt = ft.created;
+                item.machineModifiedAt = ft.modified;
+                item.machineTimestampSource = ft.source;
                 doc.items.append(item);
             }
         }
@@ -1504,6 +1788,10 @@ ScanSnapshot SystemScanner::scanNow(const SystemPaths &paths) {
                 item.paths = {aiPath};
                 item.backupPaths = {aiPath};
                 item.warnings = {QStringLiteral("No automated upstream reinstall — keep backup before removing")};
+                const FileTimes ft = statPathTimes(fi.absoluteFilePath());
+                item.machineCreatedAt = ft.created;
+                item.machineModifiedAt = ft.modified;
+                item.machineTimestampSource = ft.source;
                 doc.items.append(item);
             }
         }
@@ -1522,6 +1810,7 @@ ScanSnapshot SystemScanner::scanNow(const SystemPaths &paths) {
                         const QJsonObject vo = vv.toObject();
                         const QString version = vo.value(QStringLiteral("version")).toString();
                         const QString requested = vo.value(QStringLiteral("requested_version")).toString();
+                        const QString installPath = vo.value(QStringLiteral("install_path")).toString();
                         const bool active = vo.value(QStringLiteral("active")).toBool(false);
                         const QString srcPath = paths.tildePath(
                             vo.value(QStringLiteral("source")).toObject().value(QStringLiteral("path")).toString());
@@ -1560,6 +1849,14 @@ ScanSnapshot SystemScanner::scanNow(const SystemPaths &paths) {
                         if (!srcPath.isEmpty())
                             item.paths = {srcPath};
                         item.backupPaths = {miseSrc};
+                        FileTimes ft;
+                        if (!installPath.isEmpty())
+                            ft = statPathTimes(installPath, true, QStringLiteral("mise_install_dir"));
+                        if (!ft.modified.isValid())
+                            ft = statPathTimes(paths.expandHome(miseSrc));
+                        item.machineCreatedAt = ft.created;
+                        item.machineModifiedAt = ft.modified;
+                        item.machineTimestampSource = ft.source;
                         doc.items.append(item);
                     }
                 }
@@ -1672,6 +1969,10 @@ ScanSnapshot SystemScanner::scanNow(const SystemPaths &paths) {
                 item.warnings.append(QStringLiteral("Modifies active bar host"));
             item.warnings.append(QStringLiteral("Resets bar layout, dock, and idle timeouts to stock defaults"));
             item.configDiff = {stockShellPath, shellDiffStr, shellSha, {}};
+            const FileTimes ft = statPathTimes(userShellPath);
+            item.machineCreatedAt = ft.created;
+            item.machineModifiedAt = ft.modified;
+            item.machineTimestampSource = ft.source;
             doc.items.append(item);
         }
     }
@@ -1857,6 +2158,17 @@ ScanSnapshot SystemScanner::scanNow(const SystemPaths &paths) {
                     item.warnings.append(QStringLiteral("Bundled by installed package — disable only; drop owning package to uninstall"));
                 else if (sourceType == QLatin1String("local-plugin"))
                     item.warnings.append(QStringLiteral("No upstream git remote — keep backup before removing"));
+                if (g.isGit) {
+                    item.machineCreatedAt = g.machineCreatedAt;
+                    item.machineModifiedAt = g.machineModifiedAt;
+                    item.machineTimestampSource = g.machineTimestampSource;
+                    item.upstreamCommitAt = g.upstreamCommitAt;
+                } else {
+                    const FileTimes ft = statDirTreeLatest(dirPath);
+                    item.machineCreatedAt = ft.created;
+                    item.machineModifiedAt = ft.modified;
+                    item.machineTimestampSource = ft.source;
+                }
                 doc.items.append(item);
             }
         }
@@ -1938,7 +2250,7 @@ ScanSnapshot SystemScanner::scanNow(const SystemPaths &paths) {
                                                     : QStringLiteral("Installed custom Omarchy theme."));
                 item.portability = Portability::Portable;
                 item.manifestStatus = isActive ? QStringLiteral("active") : QStringLiteral("installed");
-                item.active = true;
+                item.active = isActive;
                 item.source = {sourceType, {}, g.remote, g.commit, {}, {}, {}};
                 item.reinstall = {!g.remote.isEmpty() || isAfterburnEdition,
                                   !g.remote.isEmpty() ? QStringLiteral("command") : QStringLiteral("copy-config"),
@@ -1979,6 +2291,17 @@ ScanSnapshot SystemScanner::scanNow(const SystemPaths &paths) {
                     item.warnings.append(QStringLiteral("Has local git edits"));
                 if (sourceType == QLatin1String("local-theme") || sourceType == QLatin1String("stock-theme-overlay"))
                     item.warnings.append(QStringLiteral("No upstream git remote — keep backup before removing"));
+                if (g.isGit) {
+                    item.machineCreatedAt = g.machineCreatedAt;
+                    item.machineModifiedAt = g.machineModifiedAt;
+                    item.machineTimestampSource = g.machineTimestampSource;
+                    item.upstreamCommitAt = g.upstreamCommitAt;
+                } else {
+                    const FileTimes ft = statDirTreeLatest(dirPath);
+                    item.machineCreatedAt = ft.created;
+                    item.machineModifiedAt = ft.modified;
+                    item.machineTimestampSource = ft.source;
+                }
                 doc.items.append(item);
             }
         }
@@ -2058,6 +2381,10 @@ ScanSnapshot SystemScanner::scanNow(const SystemPaths &paths) {
                 item.checkInstalled = {QStringLiteral("path_exists"), tildePath, QStringLiteral("file")};
                 item.paths = {tildePath};
                 item.backupPaths = {tildePath};
+                const FileTimes ft = statPathTimes(hf);
+                item.machineCreatedAt = ft.created;
+                item.machineModifiedAt = ft.modified;
+                item.machineTimestampSource = ft.source;
                 doc.items.append(item);
             }
         }
@@ -2173,6 +2500,11 @@ ScanSnapshot SystemScanner::scanNow(const SystemPaths &paths) {
                 item.warnings.append(QStringLiteral("Auto-generated by hyprchroma — will be recreated while hyprchromad/hooks remain active"));
 
             item.configDiff = {stockPath, unifiedDiff, sha, content};
+            const QString expandedCfg = paths.expandHome(tildePath);
+            const FileTimes ft = isDir ? statDirTreeLatest(expandedCfg) : statPathTimes(expandedCfg);
+            item.machineCreatedAt = ft.created;
+            item.machineModifiedAt = ft.modified;
+            item.machineTimestampSource = ft.source;
             doc.items.append(item);
         };
 
@@ -2338,7 +2670,7 @@ ScanSnapshot SystemScanner::scanNow(const SystemPaths &paths) {
                     continue;
                 }
                 const QString txt = readTextSafe(fi.absoluteFilePath(), 16384);
-                QString name, execCmd, comment;
+                QString name, execCmd, comment, iconName;
                 for (const QString &l : txt.split(QLatin1Char('\n'))) {
                     if (l.startsWith(QLatin1String("Name=")) && name.isEmpty())
                         name = l.mid(5).trimmed();
@@ -2346,32 +2678,59 @@ ScanSnapshot SystemScanner::scanNow(const SystemPaths &paths) {
                         execCmd = l.mid(5).trimmed();
                     else if (l.startsWith(QLatin1String("Comment=")) && comment.isEmpty())
                         comment = l.mid(8).trimmed();
+                    else if (l.startsWith(QLatin1String("Icon=")) && iconName.isEmpty())
+                        iconName = l.mid(5).trimmed();
                 }
 
                 const QString kind = execCmd.contains(QLatin1String("omarchy-launch-webapp"))
                                          ? QStringLiteral("webapp")
                                          : QStringLiteral("desktop-launcher");
+                QString webappUrl;
+                if (kind == QLatin1String("webapp")) {
+                    static const QRegularExpression urlRe(QStringLiteral(R"((https?://[^\s"']+))"));
+                    const auto um = urlRe.match(execCmd);
+                    if (um.hasMatch())
+                        webappUrl = um.captured(1);
+                }
+
                 const QJsonObject webappAnn = annotations.value(QStringLiteral("webapps")).toObject().value(fname).toObject();
                 const Portability port = portabilityFromString(
                     webappAnn.value(QStringLiteral("portability")).toString(QStringLiteral("portable")));
                 const QString tildePath = paths.tildePath(fi.absoluteFilePath());
+                const QString appName = name.isEmpty() ? fi.completeBaseName() : name;
 
                 CustomizationItem item;
                 item.id = QStringLiteral("desktop:") + fname;
                 item.category = QStringLiteral("webapps");
                 item.subcategory = kind;
-                item.name = name.isEmpty() ? fi.completeBaseName() : name;
+                item.name = appName;
                 item.description = comment.isEmpty() ? execCmd : comment;
                 item.portability = port;
                 item.manifestStatus = QStringLiteral("active");
                 item.active = true;
-                item.source = {kind, {}, {}, {}, {}, {}, {}};
-                item.reinstall = {false,
-                                  QStringLiteral("copy-config"),
-                                  {QStringLiteral("# Copy ") + tildePath},
-                                  false,
-                                  {},
-                                  {}};
+                item.source = {kind, {}, webappUrl, {}, {}, {}, {}};
+                if (kind == QLatin1String("webapp") && !webappUrl.isEmpty() && !iconName.isEmpty()) {
+                    item.details.insert(QStringLiteral("url"), webappUrl);
+                    item.details.insert(QStringLiteral("icon"), iconName);
+                    item.reinstall = {true,
+                                      QStringLiteral("command"),
+                                      {QStringLiteral("omarchy webapp install %1 %2 %3")
+                                           .arg(shellPathTilde(appName), shellPathTilde(webappUrl), shellPathTilde(iconName))},
+                                      false,
+                                      {},
+                                      {}};
+                } else {
+                    if (!webappUrl.isEmpty())
+                        item.details.insert(QStringLiteral("url"), webappUrl);
+                    if (!iconName.isEmpty())
+                        item.details.insert(QStringLiteral("icon"), iconName);
+                    item.reinstall = {false,
+                                      QStringLiteral("copy-config"),
+                                      {QStringLiteral("# Copy ") + tildePath},
+                                      false,
+                                      {},
+                                      {}};
+                }
                 item.uninstall = {true,
                                   QStringLiteral("remove"),
                                   {QStringLiteral("rm -f ") + shellPathTilde(tildePath)},
@@ -2381,6 +2740,10 @@ ScanSnapshot SystemScanner::scanNow(const SystemPaths &paths) {
                 item.checkInstalled = {QStringLiteral("path_exists"), tildePath, QStringLiteral("file")};
                 item.paths = {tildePath};
                 item.backupPaths = {tildePath};
+                const FileTimes ft = statPathTimes(fi.absoluteFilePath());
+                item.machineCreatedAt = ft.created;
+                item.machineModifiedAt = ft.modified;
+                item.machineTimestampSource = ft.source;
                 doc.items.append(item);
             }
         }
@@ -2512,6 +2875,10 @@ ScanSnapshot SystemScanner::scanNow(const SystemPaths &paths) {
 
             item.checkInstalled = {QStringLiteral("path_exists"), canonicalPath, QStringLiteral("file")};
             item.paths = {canonicalPath};
+            const FileTimes ft = statPathTimes(fi.absoluteFilePath(), false);
+            item.machineCreatedAt = ft.created;
+            item.machineModifiedAt = ft.modified;
+            item.machineTimestampSource = ft.source;
             doc.items.append(item);
         };
 
@@ -2559,6 +2926,10 @@ ScanSnapshot SystemScanner::scanNow(const SystemPaths &paths) {
             item.paths = {tildePath};
             item.backupPaths = {tildePath};
             item.warnings = {QStringLiteral("Local script without upstream URL — keep backup before removing")};
+            const FileTimes ft = statPathTimes(hpath);
+            item.machineCreatedAt = ft.created;
+            item.machineModifiedAt = ft.modified;
+            item.machineTimestampSource = ft.source;
             doc.items.append(item);
         }
     }
@@ -2684,6 +3055,23 @@ ScanSnapshot SystemScanner::scanNow(const SystemPaths &paths) {
                     item.details.insert(QStringLiteral("schedule"), schedule);
                 if (!meta.value(QStringLiteral("ExecStart")).isEmpty())
                     item.details.insert(QStringLiteral("exec_start"), meta.value(QStringLiteral("ExecStart")));
+
+                const QDateTime wantsMtime = findSystemdWantsMtime(unitDir, unit);
+                const FileTimes unitFt = hasCustomFile ? statPathTimes(upath) : FileTimes{};
+                const FileTimes dropinFt = statDirTreeLatest(upath + QStringLiteral(".d"));
+                QDateTime bestMod = wantsMtime;
+                QString bestSrc = wantsMtime.isValid() ? QStringLiteral("systemd_wants_symlink") : QString();
+                if (unitFt.modified.isValid() && (!bestMod.isValid() || unitFt.modified > bestMod)) {
+                    bestMod = unitFt.modified;
+                    bestSrc = QStringLiteral("file_mtime");
+                }
+                if (dropinFt.modified.isValid() && (!bestMod.isValid() || dropinFt.modified > bestMod)) {
+                    bestMod = dropinFt.modified;
+                    bestSrc = QStringLiteral("file_mtime");
+                }
+                item.machineModifiedAt = bestMod;
+                item.machineCreatedAt = wantsMtime.isValid() ? wantsMtime : (unitFt.created.isValid() ? unitFt.created : bestMod);
+                item.machineTimestampSource = bestSrc;
                 doc.items.append(item);
             }
         };
@@ -2742,6 +3130,10 @@ ScanSnapshot SystemScanner::scanNow(const SystemPaths &paths) {
             item.backupPaths = {QStringLiteral("/etc/fstab")};
             item.warnings = {QStringLiteral("Requires administrator privileges"),
                              QStringLiteral("System /etc file — manual action only")};
+            const FileTimes ft = statPathTimes(paths.etcDir + QStringLiteral("/fstab"));
+            item.machineCreatedAt = ft.created;
+            item.machineModifiedAt = ft.modified;
+            item.machineTimestampSource = ft.source;
             doc.items.append(item);
         }
 
@@ -2828,6 +3220,10 @@ ScanSnapshot SystemScanner::scanNow(const SystemPaths &paths) {
                 item.warnings = {QStringLiteral("Requires administrator privileges"),
                                  QStringLiteral("System /etc file — manual action only")};
                 item.configDiff = {{}, {}, sha, content};
+                const FileTimes ft = statPathTimes(fi.absoluteFilePath());
+                item.machineCreatedAt = ft.created;
+                item.machineModifiedAt = ft.modified;
+                item.machineTimestampSource = ft.source;
                 doc.items.append(item);
             }
         }
@@ -2887,6 +3283,10 @@ ScanSnapshot SystemScanner::scanNow(const SystemPaths &paths) {
                 if (sizeGiB >= 1.0)
                     item.warnings.append(QStringLiteral("Large local model (%1 GiB)").arg(sizeGiB, 0, 'f', 1));
                 item.warnings.append(QStringLiteral("Removed directly without local backup — re-downloadable via lms get"));
+                const FileTimes ft = statPathTimes(gf);
+                item.machineCreatedAt = ft.created;
+                item.machineModifiedAt = ft.modified;
+                item.machineTimestampSource = ft.source;
                 doc.items.append(item);
             }
         }
@@ -2931,6 +3331,10 @@ ScanSnapshot SystemScanner::scanNow(const SystemPaths &paths) {
                 item.checkInstalled = {QStringLiteral("path_exists"), mPath, QStringLiteral("file")};
                 item.paths = {mPath};
                 item.warnings = {QStringLiteral("Removed directly without local backup — re-downloadable via ollama pull")};
+                const FileTimes ft = statPathTimes(mf);
+                item.machineCreatedAt = ft.created;
+                item.machineModifiedAt = ft.modified;
+                item.machineTimestampSource = ft.source;
                 doc.items.append(item);
             }
         }
@@ -3022,6 +3426,18 @@ ScanSnapshot SystemScanner::scanNow(const SystemPaths &paths) {
             }
         }
     }
+
+    // Assign deterministic 0-based manifest indices and initialize manifest timestamps
+    const QDateTime scanGenDt = parseIsoTimestamp(doc.generatedAt);
+    for (int i = 0; i < doc.items.size(); ++i) {
+        doc.items[i].manifestIndex = i;
+        if (!doc.items[i].manifestUpdatedAt.isValid())
+            doc.items[i].manifestUpdatedAt = doc.items[i].machineModifiedAt.isValid() ? doc.items[i].machineModifiedAt : scanGenDt;
+        if (!doc.items[i].manifestAddedAt.isValid())
+            doc.items[i].manifestAddedAt = doc.items[i].machineCreatedAt.isValid() ? doc.items[i].machineCreatedAt : doc.items[i].manifestUpdatedAt;
+    }
+    for (int i = 0; i < doc.stacks.size(); ++i)
+        doc.stacks[i].manifestIndex = i;
 
     doc.rawSections = rawSections;
     doc.semanticHash = ManifestStore::computeSemanticHash(doc);

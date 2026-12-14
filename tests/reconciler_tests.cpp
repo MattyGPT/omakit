@@ -93,6 +93,7 @@ private slots:
     void reconcilerCoversAllStatusesAndStacks();
     void parsesLiveSampleManifestIfPresent();
     void liveHostScanSanityIfOmarchyInstalled();
+    void dualTimestampsSemanticHashAndDriftDirection();
 };
 
 void ReconcilerTests::parseV10ManifestSynthesizesV11Metadata() {
@@ -413,10 +414,10 @@ void ReconcilerTests::parseV10ManifestSynthesizesV11Metadata() {
         QVERIFY(viv->stackIds.contains(QStringLiteral("stack:demo-stack")));
         QVERIFY(!st->uninstallCommands.isEmpty());
 
-        // Exported JSON always upgrades to schema_version "1.1"
+        // Exported JSON always upgrades to schema_version "1.2"
         const QJsonObject exported = omakit::ManifestStore::toJsonDocument(doc).object();
         QCOMPARE(exported.value(QStringLiteral("meta")).toObject().value(QStringLiteral("schema_version")).toString(),
-                 QStringLiteral("1.1"));
+                 QStringLiteral("1.2"));
 
         // Invalid JSON rejected cleanly
         QVERIFY(!omakit::ManifestStore::parseJson("{not json").ok);
@@ -504,7 +505,7 @@ void ReconcilerTests::roundTripV11AtomicSaveAndSemanticHash() {
         const auto loadRes = omakit::ManifestStore::loadFromFile(outPath);
         QVERIFY2(loadRes.ok, qPrintable(loadRes.error));
         const auto &rt = loadRes.document;
-        QCOMPARE(rt.schemaVersion, QStringLiteral("1.1"));
+        QCOMPARE(rt.schemaVersion, QStringLiteral("1.2"));
         QCOMPARE(rt.machine.hostname, QStringLiteral("RoundTripBox"));
         QCOMPARE(rt.machine.memoryGiB, 32.0);
         QCOMPARE(rt.stacks.size(), 1);
@@ -1231,6 +1232,97 @@ void ReconcilerTests::liveHostScanSanityIfOmarchyInstalled() {
         }
         QVERIFY2(installedCount > 100, qPrintable(QStringLiteral("Expected >100 matching items on host, got %1").arg(installedCount)));
     }
+}
+
+void ReconcilerTests::dualTimestampsSemanticHashAndDriftDirection() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+
+    const QDateTime tOld = omakit::parseIsoTimestamp(QStringLiteral("2026-10-01T12:00:00Z"));
+    const QDateTime tMid = omakit::parseIsoTimestamp(QStringLiteral("2026-11-15T12:00:00Z"));
+    const QDateTime tNew = omakit::parseIsoTimestamp(QStringLiteral("2026-12-10T12:00:00Z"));
+
+    omakit::ManifestDocument doc;
+    doc.generatedAt = omakit::formatIsoTimestamp(tMid);
+    doc.machine.hostname = QStringLiteral("SourceBox");
+
+    omakit::CustomizationItem cfg;
+    cfg.id = QStringLiteral("config:hypr/bindings.lua");
+    cfg.category = QStringLiteral("configs");
+    cfg.subcategory = QStringLiteral("hypr");
+    cfg.name = QStringLiteral("hypr: bindings.lua");
+    cfg.paths = {QStringLiteral("~/.config/hypr/bindings.lua")};
+    cfg.checkInstalled = {QStringLiteral("path_exists"), QStringLiteral("~/.config/hypr/bindings.lua"),
+                          QStringLiteral("sha256:aaaa")};
+    cfg.configDiff.sha256 = QStringLiteral("aaaa");
+    cfg.machineCreatedAt = tOld;
+    cfg.machineModifiedAt = tMid;
+    cfg.machineTimestampSource = QStringLiteral("file_mtime");
+    cfg.manifestAddedAt = tOld;
+    cfg.manifestUpdatedAt = tMid;
+
+    omakit::CustomizationItem pkg;
+    pkg.id = QStringLiteral("pkg:missing-tool");
+    pkg.category = QStringLiteral("packages");
+    pkg.subcategory = QStringLiteral("arch-repo");
+    pkg.name = QStringLiteral("missing-tool");
+    pkg.checkInstalled = {QStringLiteral("pacman_pkg"), QStringLiteral("missing-tool"), QStringLiteral("installed")};
+    pkg.manifestAddedAt = tOld;
+    pkg.manifestUpdatedAt = tMid;
+
+    doc.items = {cfg, pkg};
+
+    // Semantic hash MUST ignore live machine timestamps
+    const QString h1 = omakit::ManifestStore::computeSemanticHash(doc);
+    doc.items[0].machineModifiedAt = tNew;
+    QCOMPARE(omakit::ManifestStore::computeSemanticHash(doc), h1);
+
+    // Save -> re-save unchanged preserves manifestAddedAt & manifestUpdatedAt
+    const QString mfPath = dir.filePath(QStringLiteral("m.json"));
+    doc.items[0].machineModifiedAt = tMid;
+    QVERIFY(omakit::ManifestStore::saveToFile(doc, mfPath).ok);
+
+    omakit::ManifestDocument docResave = doc;
+    docResave.generatedAt = omakit::formatIsoTimestamp(tNew);
+    docResave.items[0].manifestAddedAt = {};
+    docResave.items[0].manifestUpdatedAt = {};
+    docResave.items[1].source.version = QStringLiteral("2.0-1"); // meaningful change!
+    docResave.items[1].manifestAddedAt = {};
+    docResave.items[1].manifestUpdatedAt = {};
+    QVERIFY(omakit::ManifestStore::saveToFile(docResave, mfPath).ok);
+
+    const auto reloaded = omakit::ManifestStore::loadFromFile(mfPath);
+    QVERIFY(reloaded.ok);
+    QCOMPARE(reloaded.document.items[0].manifestAddedAt, tOld);
+    QCOMPARE(reloaded.document.items[0].manifestUpdatedAt, tMid); // unchanged item kept old manifestUpdatedAt
+    QCOMPARE(reloaded.document.items[1].manifestAddedAt, tOld);  // preserved addedAt
+    QCOMPARE(reloaded.document.items[1].manifestUpdatedAt, tNew); // bumped because version changed!
+
+    // Reconcile imported manifest against live snapshot where local file is NEWER and differs
+    omakit::SystemPaths paths = omakit::SystemPaths::systemDefaults();
+    paths.homeDir = dir.filePath(QStringLiteral("home"));
+    paths.etcDir = dir.filePath(QStringLiteral("etc"));
+    QVERIFY(writeFile(paths.homeDir + QStringLiteral("/.config/hypr/bindings.lua"), "local newer edit\n"));
+
+    omakit::ScanSnapshot live;
+    live.installedPackages.insert(QStringLiteral("omarchy"), QStringLiteral("4.6.1-1"));
+    omakit::CustomizationItem liveCfg = cfg;
+    liveCfg.machineModifiedAt = tNew;
+    liveCfg.machineCreatedAt = tOld;
+    liveCfg.machineTimestampSource = QStringLiteral("file_mtime");
+    live.liveItemsById.insert(liveCfg.id, liveCfg);
+
+    const auto rec = omakit::LiveReconciler::reconcile(reloaded.document, live, paths, false);
+    const auto *rCfg = findItem(rec, cfg.id);
+    const auto *rPkg = findItem(rec, pkg.id);
+    QVERIFY(rCfg && rPkg);
+    QCOMPARE(rCfg->liveStatus, omakit::LiveStatus::Differs);
+    QCOMPARE(rCfg->machineModifiedAt, tNew);
+    QCOMPARE(rCfg->manifestUpdatedAt, tMid);
+    QCOMPARE(rCfg->driftDirection, QStringLiteral("machine_newer"));
+    QCOMPARE(rPkg->liveStatus, omakit::LiveStatus::NotInstalled);
+    QCOMPARE(rPkg->driftDirection, QStringLiteral("only_manifest"));
+    QVERIFY(!rPkg->machineModifiedAt.isValid());
 }
 
 QTEST_MAIN(ReconcilerTests)

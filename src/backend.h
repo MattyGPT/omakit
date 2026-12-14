@@ -45,6 +45,13 @@ class Backend : public QObject {
     Q_PROPERTY(QString statusFilter READ statusFilter WRITE setStatusFilter NOTIFY filterStateChanged)
     Q_PROPERTY(QVariantList categoryOptions READ categoryOptions NOTIFY stateChanged)
 
+    // --- Ordering, Grouping & Overview ---
+    Q_PROPERTY(QString sortMode READ sortMode WRITE setSortMode NOTIFY sortStateChanged)
+    Q_PROPERTY(bool sortDescending READ sortDescending WRITE setSortDescending NOTIFY sortStateChanged)
+    Q_PROPERTY(bool groupingEnabled READ groupingEnabled WRITE setGroupingEnabled NOTIFY sortStateChanged)
+    Q_PROPERTY(bool sortSupportsGrouping READ sortSupportsGrouping NOTIFY sortStateChanged)
+    Q_PROPERTY(QVariantMap overviewSummary READ overviewSummary NOTIFY stateChanged)
+
     // --- Inventory Counts ---
     Q_PROPERTY(int totalItemCount READ totalItemCount NOTIFY stateChanged)
     Q_PROPERTY(int visibleItemCount READ visibleItemCount NOTIFY filterStateChanged)
@@ -73,6 +80,7 @@ class Backend : public QObject {
     // --- Guided Walkthrough State ---
     Q_PROPERTY(bool walkthroughActive READ walkthroughActive NOTIFY walkthroughChanged)
     Q_PROPERTY(bool walkthroughSkipMatching READ walkthroughSkipMatching WRITE setWalkthroughSkipMatching NOTIFY walkthroughChanged)
+    Q_PROPERTY(QString walkthroughOrderMode READ walkthroughOrderMode WRITE setWalkthroughOrderMode NOTIFY walkthroughChanged)
     Q_PROPERTY(int walkthroughIndex READ walkthroughIndex NOTIFY walkthroughChanged)
     Q_PROPERTY(int walkthroughTotal READ walkthroughTotal NOTIFY walkthroughChanged)
     Q_PROPERTY(bool walkthroughCompleted READ walkthroughCompleted NOTIFY walkthroughChanged)
@@ -132,6 +140,16 @@ public:
     void setStatusFilter(const QString &status);
     QVariantList categoryOptions() const { return m_categoryOptions; }
 
+    // Sort, Grouping & Overview Getters / Setters
+    QString sortMode() const { return omakit::sortModeToString(m_sortMode); }
+    void setSortMode(const QString &mode);
+    bool sortDescending() const { return m_sortDescending; }
+    void setSortDescending(bool descending);
+    bool groupingEnabled() const { return m_groupingEnabled; }
+    void setGroupingEnabled(bool enabled);
+    bool sortSupportsGrouping() const { return omakit::sortModeSupportsGrouping(m_sortMode); }
+    QVariantMap overviewSummary() const { return m_overviewSummary; }
+
     // Counts
     int totalItemCount() const { return m_itemModel.rowCount(); }
     int visibleItemCount() const { return m_itemProxy.rowCount(); }
@@ -161,6 +179,8 @@ public:
     bool walkthroughActive() const { return m_walkthroughActive; }
     bool walkthroughSkipMatching() const { return m_walkthroughSkipMatching; }
     void setWalkthroughSkipMatching(bool skip);
+    QString walkthroughOrderMode() const { return m_walkthroughOrderMode; }
+    void setWalkthroughOrderMode(const QString &mode);
     int walkthroughIndex() const { return m_walkthroughIndex; }
     int walkthroughTotal() const { return m_walkthroughModel.rowCount(); }
     bool walkthroughCompleted() const { return m_walkthroughCompleted; }
@@ -215,6 +235,9 @@ public:
     Q_INVOKABLE void exportManualChecklistDialog();
 
     Q_INVOKABLE void resetFilters();
+    Q_INVOKABLE void selectSortMode(const QString &mode);
+    Q_INVOKABLE void toggleSortDirection();
+    Q_INVOKABLE int sectionCount(const QString &sectionKey) const;
     Q_INVOKABLE void openUrl(const QString &url);
     Q_INVOKABLE void openPathInEditor(const QString &path);
     Q_INVOKABLE void revealPath(const QString &path);
@@ -231,6 +254,7 @@ signals:
     void stateChanged();
     void scanStateChanged();
     void filterStateChanged();
+    void sortStateChanged();
     void selectionChanged();
     void walkthroughChanged();
     void queueStateChanged();
@@ -246,6 +270,11 @@ private:
     void rebuildWalkthroughEntries();
     void advanceWalkthroughToNextPending(int fromIndex);
     void syncQueueSelectionStates();
+    void loadSortPreferences();
+    void saveSortPreferences() const;
+    void applySortConfig();
+    QString preferencesFilePath() const;
+    void requestAsyncCascadeCheck(const QString &pkgName) const;
     QVariantMap buildItemDetailMap(const omakit::CustomizationItem &item) const;
     QVariantMap buildStackDetailMap(const omakit::CompositeStack &stack) const;
     omakit::ActionKind defaultActionForItem(const omakit::CustomizationItem &item) const;
@@ -289,6 +318,15 @@ private:
     QString m_statusFilter;
     QVariantList m_categoryOptions;
 
+    omakit::SortMode m_sortMode = omakit::SortMode::MachineModified;
+    bool m_sortDescending = true;
+    bool m_groupingEnabled = true;
+    QVariantMap m_overviewSummary;
+
+    mutable QHash<QString, omakit::ActionPlanner::CascadeCheck> m_cascadeCache;
+    mutable QSet<QString> m_cascadeInFlight;
+    quint64 m_cascadeGen = 0;
+
     int m_portableCount = 0;
     int m_personalCount = 0;
     int m_machineSpecificCount = 0;
@@ -304,6 +342,7 @@ private:
 
     bool m_walkthroughActive = false;
     bool m_walkthroughSkipMatching = true;
+    QString m_walkthroughOrderMode = QStringLiteral("dependency");
     int m_walkthroughIndex = 0;
     bool m_walkthroughCompleted = false;
     int m_walkthroughQueuedCount = 0;

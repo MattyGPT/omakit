@@ -1,16 +1,36 @@
 #pragma once
 
 // Qt item models backing Omakit's left pane (Items, Composite Stacks, and
-// Walkthrough progress checklist) with zero-lag QSortFilterProxyModel filtering.
+// Walkthrough progress checklist) with zero-lag QSortFilterProxyModel filtering,
+// multi-mode sorting, and sticky ListView.section grouping.
 
 #include "types.h"
 
 #include <QAbstractListModel>
+#include <QCollator>
+#include <QDateTime>
 #include <QHash>
 #include <QSet>
 #include <QSortFilterProxyModel>
 
 namespace omakit {
+
+// Shared sorting & section-grouping helpers used by both QML proxy models and CLI.
+QString timeBucketKey(const QDateTime &dtUtc, const QDateTime &nowUtc = QDateTime::currentDateTimeUtc());
+int liveStatusPriority(LiveStatus status);
+int itemRiskTier(const CustomizationItem &item);
+QString riskTierKey(int tier);
+QString itemSectionGroupKey(const CustomizationItem &item, SortMode mode, bool groupingEnabled,
+                            const QDateTime &nowUtc = QDateTime::currentDateTimeUtc());
+QString stackSectionGroupKey(const CompositeStack &stack, SortMode mode, bool groupingEnabled,
+                             const QDateTime &nowUtc = QDateTime::currentDateTimeUtc());
+QString defaultSectionGroupLabel(const QString &groupKey);
+bool itemLessThan(const CustomizationItem &a, const CustomizationItem &b, SortMode mode, bool descending,
+                  const QCollator &collator);
+bool stackLessThan(const CompositeStack &a, const CompositeStack &b, SortMode mode, bool descending,
+                   const QCollator &collator);
+void sortItems(QList<CustomizationItem> &items, SortMode mode, bool descending);
+void sortStacks(QList<CompositeStack> &stacks, SortMode mode, bool descending);
 
 class ItemListModel : public QAbstractListModel {
     Q_OBJECT
@@ -38,6 +58,29 @@ public:
         VersionRole,
         HasWarningsRole,
         IsStackRole,
+        HasHighRiskWarningRole,
+        SourceTypeRole,
+        SourceRepoRole,
+        StockValueRole,
+        CurrentValueRole,
+        MachineCreatedAtRole,
+        MachineModifiedAtRole,
+        MachineModifiedEpochRole,
+        MachineTimestampSourceRole,
+        ManifestAddedAtRole,
+        ManifestUpdatedAtRole,
+        ManifestUpdatedEpochRole,
+        UpstreamCommitAtRole,
+        DriftDirectionRole,
+        InstallDateRole,
+        GroupRole,
+        ScheduleRole,
+        ExecStartRole,
+        StackIdsRole,
+        DiffStockPathRole,
+        ManifestIndexRole,
+        SectionGroupRole,
+        SectionGroupKeyRole,
     };
     Q_ENUM(Roles)
 
@@ -71,6 +114,8 @@ class ItemFilterProxyModel : public QSortFilterProxyModel {
 public:
     explicit ItemFilterProxyModel(QObject *parent = nullptr);
 
+    QVariant data(const QModelIndex &index, int role = Qt::DisplayRole) const override;
+
     void setSearchText(const QString &text);
     void setPortabilityFilters(bool portable, bool personal, bool machineSpecific);
     void setShowInactive(bool show);
@@ -78,8 +123,14 @@ public:
     void setStatusFilter(const QString &status);
     void setStackFilter(const QString &stackId);
 
+    void setSortConfig(SortMode mode, bool descending, bool groupingEnabled);
+    SortMode sortMode() const { return m_sortMode; }
+    bool sortDescending() const { return m_sortDescending; }
+    bool groupingEnabled() const { return m_groupingEnabled; }
+
     Q_INVOKABLE QString idAt(int row) const;
     Q_INVOKABLE int rowForId(const QString &id) const;
+    Q_INVOKABLE int sectionCount(const QString &sectionKey) const;
     QStringList visibleIds() const;
 
 signals:
@@ -87,8 +138,11 @@ signals:
 
 protected:
     bool filterAcceptsRow(int sourceRow, const QModelIndex &sourceParent) const override;
+    bool lessThan(const QModelIndex &sourceLeft, const QModelIndex &sourceRight) const override;
 
 private:
+    void rebuildSectionCounts();
+
     QString m_search;
     bool m_showPortable = true;
     bool m_showPersonal = true;
@@ -97,6 +151,12 @@ private:
     QString m_category;
     QString m_status;
     QString m_stackId;
+
+    SortMode m_sortMode = SortMode::MachineModified;
+    bool m_sortDescending = true;
+    bool m_groupingEnabled = true;
+    QCollator m_collator;
+    QHash<QString, int> m_sectionCounts;
 };
 
 class StackListModel : public QAbstractListModel {
@@ -121,6 +181,16 @@ public:
         RequiresElevationRole,
         HasWarningsRole,
         IsStackRole,
+        HasHighRiskWarningRole,
+        MachineCreatedAtRole,
+        MachineModifiedAtRole,
+        MachineModifiedEpochRole,
+        ManifestUpdatedAtRole,
+        ManifestUpdatedEpochRole,
+        DriftDirectionRole,
+        ManifestIndexRole,
+        SectionGroupRole,
+        SectionGroupKeyRole,
     };
     Q_ENUM(Roles)
 
@@ -151,13 +221,21 @@ class StackFilterProxyModel : public QSortFilterProxyModel {
 public:
     explicit StackFilterProxyModel(QObject *parent = nullptr);
 
+    QVariant data(const QModelIndex &index, int role = Qt::DisplayRole) const override;
+
     void setSearchText(const QString &text);
     void setPortabilityFilters(bool portable, bool personal, bool machineSpecific);
     void setStatusFilter(const QString &status);
     void setItemsModel(const ItemListModel *itemsModel);
 
+    void setSortConfig(SortMode mode, bool descending, bool groupingEnabled);
+    SortMode sortMode() const { return m_sortMode; }
+    bool sortDescending() const { return m_sortDescending; }
+    bool groupingEnabled() const { return m_groupingEnabled; }
+
     Q_INVOKABLE QString idAt(int row) const;
     Q_INVOKABLE int rowForId(const QString &id) const;
+    Q_INVOKABLE int sectionCount(const QString &sectionKey) const;
     QStringList visibleIds() const;
 
 signals:
@@ -165,14 +243,23 @@ signals:
 
 protected:
     bool filterAcceptsRow(int sourceRow, const QModelIndex &sourceParent) const override;
+    bool lessThan(const QModelIndex &sourceLeft, const QModelIndex &sourceRight) const override;
 
 private:
+    void rebuildSectionCounts();
+
     QString m_search;
     bool m_showPortable = true;
     bool m_showPersonal = true;
     bool m_showMachineSpecific = true;
     QString m_status;
     const ItemListModel *m_itemsModel = nullptr;
+
+    SortMode m_sortMode = SortMode::MachineModified;
+    bool m_sortDescending = true;
+    bool m_groupingEnabled = true;
+    QCollator m_collator;
+    QHash<QString, int> m_sectionCounts;
 };
 
 struct WalkthroughEntry {

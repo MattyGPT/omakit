@@ -400,6 +400,14 @@ private slots:
         QCOMPARE(activeInstall.steps.size(), 3);
         QCOMPARE(activeInstall.steps.at(2).arguments, (QStringList{"theme", "set", "nord-extra"}));
 
+        // 4b. Legacy manifest with active=true but manifestStatus="installed" must NOT switch active theme
+        inactiveTheme.manifestStatus = "installed";
+        const auto legacyNonActiveInstall = planner.planItem(inactiveTheme, omakit::ActionKind::Install, live, doc);
+        QCOMPARE(legacyNonActiveInstall.steps.size(), 2);
+        for (const auto &s : legacyNonActiveInstall.steps)
+            QVERIFY(!s.commandPreview.contains("theme set"));
+        inactiveTheme.manifestStatus.clear();
+
         // 5. Git URL safety checks reject remote helpers and option injection
         QVERIFY(!omakit::ActionPlanner::isSafeGitUrl("ext::sh -c id"));
         QVERIFY(!omakit::ActionPlanner::isSafeGitUrl("-u/tmp/evil"));

@@ -422,6 +422,9 @@ void synthesizeItemMetadata(CustomizationItem &it, const QHash<QString, QJsonObj
             } else if (key == QLatin1String("theme")) {
                 it.uninstall.commands = {QStringLiteral("omarchy theme set tokyo-night")};
                 it.uninstall.notes = QStringLiteral("Restores stock Omarchy theme (Tokyo Night).");
+            } else if (key == QLatin1String("font")) {
+                it.uninstall.commands = {QStringLiteral("omarchy font set 'JetBrainsMono Nerd Font'")};
+                it.uninstall.notes = QStringLiteral("Restores stock Omarchy monospace font (JetBrainsMono Nerd Font).");
             } else {
                 it.uninstall.supported = false;
                 it.uninstall.method = QStringLiteral("manual");
@@ -443,6 +446,8 @@ void synthesizeItemMetadata(CustomizationItem &it, const QHash<QString, QJsonObj
                 it.backupPaths = {QStringLiteral("~/.local/state/omarchy/current/icons.name")};
             else if (key == QLatin1String("theme"))
                 it.backupPaths = {QStringLiteral("~/.local/state/omarchy/current/theme.name")};
+            else if (key == QLatin1String("font"))
+                it.backupPaths = {QStringLiteral("~/.config/fontconfig/fonts.conf")};
         }
         return;
     }
@@ -1435,6 +1440,10 @@ void LiveReconciler::reconcileStack(CompositeStack &stack, const QHash<QString, 
     int manual = 0;
     int manualPresent = 0;
     int removedStock = 0;
+    bool allOnlyMachine = true;
+    stack.earliestMachineCreatedAt = {};
+    stack.latestMachineModifiedAt = {};
+    stack.latestManifestUpdatedAt = {};
 
     for (const QString &mid : stack.memberIds) {
         const auto found = itemsById.constFind(mid);
@@ -1442,6 +1451,23 @@ void LiveReconciler::reconcileStack(CompositeStack &stack, const QHash<QString, 
             continue;
         ++total;
         const CustomizationItem &member = found.value();
+        if (member.driftDirection != QLatin1String("only_machine"))
+            allOnlyMachine = false;
+        if (member.machineCreatedAt.isValid()
+            && (!stack.earliestMachineCreatedAt.isValid()
+                || member.machineCreatedAt < stack.earliestMachineCreatedAt)) {
+            stack.earliestMachineCreatedAt = member.machineCreatedAt;
+        }
+        if (member.machineModifiedAt.isValid()
+            && (!stack.latestMachineModifiedAt.isValid()
+                || member.machineModifiedAt > stack.latestMachineModifiedAt)) {
+            stack.latestMachineModifiedAt = member.machineModifiedAt;
+        }
+        if (member.manifestUpdatedAt.isValid()
+            && (!stack.latestManifestUpdatedAt.isValid()
+                || member.manifestUpdatedAt > stack.latestManifestUpdatedAt)) {
+            stack.latestManifestUpdatedAt = member.manifestUpdatedAt;
+        }
         switch (member.liveStatus) {
         case LiveStatus::Installed:
             ++installed;
@@ -1502,6 +1528,29 @@ void LiveReconciler::reconcileStack(CompositeStack &stack, const QHash<QString, 
         stack.liveStatus = LiveStatus::Differs;
         stack.active = (stack.installedMemberCount > 0 || differs > 0);
     }
+
+    if (total > 0 && allOnlyMachine) {
+        stack.driftDirection = QStringLiteral("only_machine");
+    } else if (stack.liveStatus == LiveStatus::NotInstalled
+               || (stack.liveStatus == LiveStatus::ManualOnly && manualPresent == 0)) {
+        stack.driftDirection = QStringLiteral("only_manifest");
+    } else if (stack.liveStatus == LiveStatus::Installed) {
+        stack.driftDirection = QStringLiteral("in_sync");
+    } else if (stack.latestMachineModifiedAt.isValid() && stack.latestManifestUpdatedAt.isValid()) {
+        const qint64 delta = stack.latestManifestUpdatedAt.secsTo(stack.latestMachineModifiedAt);
+        if (delta > 2)
+            stack.driftDirection = QStringLiteral("machine_newer");
+        else if (delta < -2)
+            stack.driftDirection = QStringLiteral("manifest_newer");
+        else
+            stack.driftDirection.clear();
+    } else if (stack.latestMachineModifiedAt.isValid()) {
+        stack.driftDirection = QStringLiteral("machine_newer");
+    } else if (stack.latestManifestUpdatedAt.isValid()) {
+        stack.driftDirection = QStringLiteral("manifest_newer");
+    } else {
+        stack.driftDirection.clear();
+    }
 }
 
 ManifestDocument LiveReconciler::reconcile(const ManifestDocument &target, const ScanSnapshot &live,
@@ -1509,17 +1558,106 @@ ManifestDocument LiveReconciler::reconcile(const ManifestDocument &target, const
     ManifestDocument result = target;
     synthesizeMissingMetadata(result);
 
+    const QDateTime docGenDt = parseIsoTimestamp(result.generatedAt);
     QHash<QString, CustomizationItem> itemsById;
     itemsById.reserve(result.items.size());
 
-    for (CustomizationItem &item : result.items) {
+    for (int i = 0; i < result.items.size(); ++i) {
+        CustomizationItem &item = result.items[i];
+        if (item.manifestIndex < 0)
+            item.manifestIndex = i;
+
         QString detail;
         item.liveStatus = probeItem(item, live, paths, isLocalAudit, &detail);
         item.liveDetail = detail;
+
+        if (isLocalAudit) {
+            if (!item.manifestUpdatedAt.isValid())
+                item.manifestUpdatedAt = item.machineModifiedAt.isValid() ? item.machineModifiedAt : docGenDt;
+            if (!item.manifestAddedAt.isValid())
+                item.manifestAddedAt = item.machineCreatedAt.isValid() ? item.machineCreatedAt : item.manifestUpdatedAt;
+            item.driftDirection = QStringLiteral("only_machine");
+        } else {
+            // Preserve the imported manifest's own recorded timestamps before overwriting
+            // machine* fields with THIS machine's live state.
+            if (!item.manifestUpdatedAt.isValid())
+                item.manifestUpdatedAt = item.machineModifiedAt.isValid() ? item.machineModifiedAt : docGenDt;
+            if (!item.manifestAddedAt.isValid())
+                item.manifestAddedAt = item.machineCreatedAt.isValid() ? item.machineCreatedAt : item.manifestUpdatedAt;
+
+            // Populate THIS machine's live timestamps from `live` snapshot or direct stat.
+            item.machineCreatedAt = {};
+            item.machineModifiedAt = {};
+            item.machineTimestampSource.clear();
+
+            const auto liveIt = live.liveItemsById.constFind(item.id);
+            if (liveIt != live.liveItemsById.constEnd() && item.liveStatus != LiveStatus::NotInstalled) {
+                item.machineCreatedAt = liveIt->machineCreatedAt;
+                item.machineModifiedAt = liveIt->machineModifiedAt;
+                item.machineTimestampSource = liveIt->machineTimestampSource;
+                if (!item.upstreamCommitAt.isValid())
+                    item.upstreamCommitAt = liveIt->upstreamCommitAt;
+            } else if (item.checkInstalled.type == QLatin1String("pacman_pkg")) {
+                const QString pkg = item.checkInstalled.target;
+                if (item.liveStatus == LiveStatus::RemovedFromStock) {
+                    if (live.pacmanLastRemoved.contains(pkg)) {
+                        item.machineModifiedAt = live.pacmanLastRemoved.value(pkg);
+                        item.machineCreatedAt = item.machineModifiedAt;
+                        item.machineTimestampSource = QStringLiteral("pacman_log_remove");
+                    }
+                } else if (item.liveStatus != LiveStatus::NotInstalled) {
+                    if (live.pacmanFirstInstalled.contains(pkg))
+                        item.machineCreatedAt = live.pacmanFirstInstalled.value(pkg);
+                    if (live.pacmanLastModified.contains(pkg)) {
+                        item.machineModifiedAt = live.pacmanLastModified.value(pkg);
+                        item.machineTimestampSource =
+                            live.pacmanTimestampSource.value(pkg, QStringLiteral("pacman_db"));
+                    }
+                    if (!item.machineCreatedAt.isValid())
+                        item.machineCreatedAt = item.machineModifiedAt;
+                }
+            } else if (item.liveStatus != LiveStatus::NotInstalled && !item.paths.isEmpty()) {
+                const QFileInfo fi(resolveSystemPath(item.paths.constFirst(), paths));
+                if (fi.exists() || fi.isSymLink()) {
+                    if (fi.lastModified().isValid()) {
+                        item.machineModifiedAt = fi.lastModified().toUTC();
+                        item.machineTimestampSource = QStringLiteral("file_mtime");
+                    }
+                    item.machineCreatedAt = fi.birthTime().isValid() ? fi.birthTime().toUTC() : item.machineModifiedAt;
+                }
+            }
+
+            // Compute directional drift between this machine and the imported manifest.
+            if (item.liveStatus == LiveStatus::NotInstalled) {
+                item.driftDirection = QStringLiteral("only_manifest");
+            } else if (item.liveStatus == LiveStatus::Installed || item.liveStatus == LiveStatus::RemovedFromStock) {
+                item.driftDirection = QStringLiteral("in_sync");
+            } else if (item.liveStatus == LiveStatus::ManualOnly && !isManualMemberPresent(item, paths)) {
+                item.driftDirection = QStringLiteral("only_manifest");
+            } else if (item.machineModifiedAt.isValid() && item.manifestUpdatedAt.isValid()) {
+                const qint64 delta = item.manifestUpdatedAt.secsTo(item.machineModifiedAt);
+                if (delta > 2)
+                    item.driftDirection = QStringLiteral("machine_newer");
+                else if (delta < -2)
+                    item.driftDirection = QStringLiteral("manifest_newer");
+                else
+                    item.driftDirection.clear();
+            } else if (item.machineModifiedAt.isValid()) {
+                item.driftDirection = QStringLiteral("machine_newer");
+            } else if (item.manifestUpdatedAt.isValid()) {
+                item.driftDirection = QStringLiteral("manifest_newer");
+            } else {
+                item.driftDirection.clear();
+            }
+        }
+
         itemsById.insert(item.id, item);
     }
 
-    for (CompositeStack &stack : result.stacks) {
+    for (int i = 0; i < result.stacks.size(); ++i) {
+        CompositeStack &stack = result.stacks[i];
+        if (stack.manifestIndex < 0)
+            stack.manifestIndex = i;
         reconcileStack(stack, itemsById, paths);
     }
 

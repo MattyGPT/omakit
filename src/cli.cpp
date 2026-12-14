@@ -1,12 +1,14 @@
 #include "cli.h"
 
 #include "actionplanner.h"
+#include "itemmodel.h"
 #include "livereconciler.h"
 #include "manifeststore.h"
 #include "skill_text.h"
 #include "systemscanner.h"
 
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QDir>
 #include <QFileInfo>
 #include <QJsonArray>
@@ -23,10 +25,62 @@ void printUsage(QTextStream &out) {
         << "Usage:\n"
         << "  omakit [open] [--search <query>] [manifest.json]\n"
         << "  omakit scan [--json] [--output <file>] [--portability portable|machine-specific|personal|all]\n"
-        << "  omakit diff <manifest.json> [--json] [--portability ...] [--category <cat>]\n"
+        << "              [--category <cat>] [--status <status>] [--sort <mode>] [--reverse] [--group <mode>]\n"
+        << "  omakit diff <manifest.json> [--json] [--portability ...] [--category <cat>] [--status <status>]\n"
+        << "              [--sort <mode>] [--reverse] [--group <mode>]\n"
         << "  omakit plan <install|uninstall|disable|restore_stock> <id...> [--manifest <file>] [--json]\n"
         << "  omakit skill install\n"
-        << "  omakit --version | --help\n";
+        << "  omakit --version | --help\n\n"
+        << "Sort modes: machine_modified, machine_added, manifest_updated, manifest_order, status, category, name, risk, source\n"
+        << "Group modes: auto, none, time, status, category, risk, source\n";
+}
+
+bool isValidSortModeArg(const QString &s) {
+    const QString low = s.trimmed().toLower();
+    static const QSet<QString> kValid{
+        QStringLiteral("machine_modified"), QStringLiteral("modified"),
+        QStringLiteral("machine_added"),    QStringLiteral("added"),
+        QStringLiteral("installed"),        QStringLiteral("manifest_updated"),
+        QStringLiteral("manifest_modified"), QStringLiteral("manifest_order"),
+        QStringLiteral("order"),            QStringLiteral("default"),
+        QStringLiteral("status"),           QStringLiteral("drift"),
+        QStringLiteral("category"),         QStringLiteral("name"),
+        QStringLiteral("risk"),             QStringLiteral("safety"),
+        QStringLiteral("source"),           QStringLiteral("origin"),
+    };
+    return kValid.contains(low);
+}
+
+bool isValidGroupModeArg(const QString &s) {
+    const QString low = s.trimmed().toLower();
+    static const QSet<QString> kValid{
+        QStringLiteral("auto"),     QStringLiteral("none"), QStringLiteral("time"),
+        QStringLiteral("status"),   QStringLiteral("category"), QStringLiteral("risk"),
+        QStringLiteral("source"),
+    };
+    return kValid.contains(low);
+}
+
+QString computeCliGroupKey(const CustomizationItem &it, SortMode sortMode, const QString &groupArg,
+                           const QDateTime &nowUtc) {
+    const QString g = groupArg.trimmed().toLower();
+    if (g.isEmpty() || g == QLatin1String("none"))
+        return {};
+    if (g == QLatin1String("auto"))
+        return itemSectionGroupKey(it, sortMode, true, nowUtc);
+    if (g == QLatin1String("time")) {
+        const SortMode tm = sortModeIsChronological(sortMode) ? sortMode : SortMode::MachineModified;
+        return itemSectionGroupKey(it, tm, true, nowUtc);
+    }
+    if (g == QLatin1String("status"))
+        return itemSectionGroupKey(it, SortMode::Status, true, nowUtc);
+    if (g == QLatin1String("category"))
+        return itemSectionGroupKey(it, SortMode::Category, true, nowUtc);
+    if (g == QLatin1String("risk"))
+        return itemSectionGroupKey(it, SortMode::Risk, true, nowUtc);
+    if (g == QLatin1String("source"))
+        return itemSectionGroupKey(it, SortMode::Source, true, nowUtc);
+    return {};
 }
 
 bool portabilityMatchesFilter(Portability p, const QString &filter) {
@@ -42,6 +96,11 @@ int cmdScan(const QStringList &args, const SystemPaths &paths) {
     bool jsonMode = false;
     QString outputPath;
     QString portabilityFilter = QStringLiteral("all");
+    QString categoryFilter;
+    QString statusFilter;
+    QString sortArg;
+    bool reverse = false;
+    QString groupArg;
 
     for (int i = 0; i < args.size(); ++i) {
         const QString &a = args.at(i);
@@ -51,6 +110,24 @@ int cmdScan(const QStringList &args, const SystemPaths &paths) {
             outputPath = args.at(++i);
         } else if (a == QLatin1String("--portability") && i + 1 < args.size()) {
             portabilityFilter = args.at(++i);
+        } else if (a == QLatin1String("--category") && i + 1 < args.size()) {
+            categoryFilter = args.at(++i);
+        } else if (a == QLatin1String("--status") && i + 1 < args.size()) {
+            statusFilter = args.at(++i);
+        } else if (a == QLatin1String("--sort") && i + 1 < args.size()) {
+            sortArg = args.at(++i);
+            if (!isValidSortModeArg(sortArg)) {
+                err << "omakit scan: invalid sort mode: " << sortArg << "\n";
+                return 1;
+            }
+        } else if (a == QLatin1String("--reverse")) {
+            reverse = true;
+        } else if (a == QLatin1String("--group") && i + 1 < args.size()) {
+            groupArg = args.at(++i);
+            if (!isValidGroupModeArg(groupArg)) {
+                err << "omakit scan: invalid group mode: " << groupArg << "\n";
+                return 1;
+            }
         } else {
             err << "omakit scan: unknown option: " << a << "\n";
             return 1;
@@ -60,18 +137,36 @@ int cmdScan(const QStringList &args, const SystemPaths &paths) {
     ScanSnapshot snap = SystemScanner::scanNow(paths);
     ManifestDocument doc = LiveReconciler::reconcile(snap.manifest, snap, paths, true);
 
-    if (portabilityFilter != QLatin1String("all")) {
+    if (portabilityFilter != QLatin1String("all") || !categoryFilter.isEmpty() || !statusFilter.isEmpty()) {
         QList<CustomizationItem> filteredItems;
-        for (const auto &it : doc.items)
-            if (portabilityMatchesFilter(it.portability, portabilityFilter))
-                filteredItems.append(it);
+        for (const auto &it : doc.items) {
+            if (!portabilityMatchesFilter(it.portability, portabilityFilter))
+                continue;
+            if (!categoryFilter.isEmpty() && it.category != categoryFilter)
+                continue;
+            if (!statusFilter.isEmpty() && liveStatusToString(it.liveStatus) != statusFilter)
+                continue;
+            filteredItems.append(it);
+        }
         doc.items = filteredItems;
 
         QList<CompositeStack> filteredStacks;
-        for (const auto &st : doc.stacks)
-            if (portabilityMatchesFilter(st.portability, portabilityFilter))
-                filteredStacks.append(st);
+        for (const auto &st : doc.stacks) {
+            if (!portabilityMatchesFilter(st.portability, portabilityFilter))
+                continue;
+            if (!statusFilter.isEmpty() && liveStatusToString(st.liveStatus) != statusFilter)
+                continue;
+            filteredStacks.append(st);
+        }
         doc.stacks = filteredStacks;
+    }
+
+    const SortMode sortMode =
+        sortArg.isEmpty() ? SortMode::MachineModified : sortModeFromString(sortArg, SortMode::MachineModified);
+    const bool descending = reverse ? !sortModeDefaultDescending(sortMode) : sortModeDefaultDescending(sortMode);
+    if (!sortArg.isEmpty() || reverse) {
+        sortItems(doc.items, sortMode, descending);
+        sortStacks(doc.stacks, sortMode, descending);
     }
 
     if (!outputPath.isEmpty()) {
@@ -90,6 +185,22 @@ int cmdScan(const QStringList &args, const SystemPaths &paths) {
     out << "Host: " << doc.machine.hostname << " (Omarchy " << doc.machine.omarchyVersion << ", "
         << doc.machine.omarchyChannel << ")\n";
     out << "Items: " << doc.items.size() << " · Stacks: " << doc.stacks.size() << "\n";
+    if (!sortArg.isEmpty() || !groupArg.isEmpty() || !categoryFilter.isEmpty() || !statusFilter.isEmpty()) {
+        const QDateTime nowUtc = QDateTime::currentDateTimeUtc();
+        QString lastGroup;
+        for (const auto &it : doc.items) {
+            const QString gKey = computeCliGroupKey(it, sortMode, groupArg, nowUtc);
+            if (!gKey.isEmpty() && gKey != lastGroup) {
+                lastGroup = gKey;
+                out << "\n[" << defaultSectionGroupLabel(gKey) << "]\n";
+            }
+            const QString ts = formatIsoTimestamp(it.machineModifiedAt);
+            out << "  [" << liveStatusToString(it.liveStatus) << "] " << it.id << " (" << it.category << ")";
+            if (!ts.isEmpty())
+                out << " · " << ts;
+            out << "\n";
+        }
+    }
     if (!outputPath.isEmpty())
         out << "Saved: " << outputPath << "\n";
     return 0;
@@ -103,6 +214,10 @@ int cmdDiff(const QStringList &args, const SystemPaths &paths) {
     QString manifestPath;
     QString portabilityFilter = QStringLiteral("all");
     QString categoryFilter;
+    QString statusFilter;
+    QString sortArg;
+    bool reverse = false;
+    QString groupArg;
 
     for (int i = 0; i < args.size(); ++i) {
         const QString &a = args.at(i);
@@ -112,6 +227,22 @@ int cmdDiff(const QStringList &args, const SystemPaths &paths) {
             portabilityFilter = args.at(++i);
         } else if (a == QLatin1String("--category") && i + 1 < args.size()) {
             categoryFilter = args.at(++i);
+        } else if (a == QLatin1String("--status") && i + 1 < args.size()) {
+            statusFilter = args.at(++i);
+        } else if (a == QLatin1String("--sort") && i + 1 < args.size()) {
+            sortArg = args.at(++i);
+            if (!isValidSortModeArg(sortArg)) {
+                err << "omakit diff: invalid sort mode: " << sortArg << "\n";
+                return 1;
+            }
+        } else if (a == QLatin1String("--reverse")) {
+            reverse = true;
+        } else if (a == QLatin1String("--group") && i + 1 < args.size()) {
+            groupArg = args.at(++i);
+            if (!isValidGroupModeArg(groupArg)) {
+                err << "omakit diff: invalid group mode: " << groupArg << "\n";
+                return 1;
+            }
         } else if (!a.startsWith(QLatin1Char('-')) && manifestPath.isEmpty()) {
             manifestPath = a;
         } else {
@@ -134,19 +265,42 @@ int cmdDiff(const QStringList &args, const SystemPaths &paths) {
     const ScanSnapshot live = SystemScanner::scanNow(paths);
     const ManifestDocument reconciled = LiveReconciler::reconcile(loaded.document, live, paths, false);
 
-    QHash<QString, int> statusCounts;
-    QJsonArray itemArray;
     QList<CustomizationItem> filteredItems;
-
     for (const auto &it : reconciled.items) {
         if (!portabilityMatchesFilter(it.portability, portabilityFilter))
             continue;
         if (!categoryFilter.isEmpty() && it.category != categoryFilter)
             continue;
+        if (!statusFilter.isEmpty() && liveStatusToString(it.liveStatus) != statusFilter)
+            continue;
         filteredItems.append(it);
+    }
+
+    QList<CompositeStack> filteredStacks;
+    for (const auto &st : reconciled.stacks) {
+        if (!portabilityMatchesFilter(st.portability, portabilityFilter))
+            continue;
+        if (!statusFilter.isEmpty() && liveStatusToString(st.liveStatus) != statusFilter)
+            continue;
+        filteredStacks.append(st);
+    }
+
+    const SortMode sortMode =
+        sortArg.isEmpty() ? SortMode::ManifestOrder : sortModeFromString(sortArg, SortMode::ManifestOrder);
+    const bool descending = reverse ? !sortModeDefaultDescending(sortMode) : sortModeDefaultDescending(sortMode);
+    if (!sortArg.isEmpty() || reverse) {
+        sortItems(filteredItems, sortMode, descending);
+        sortStacks(filteredStacks, sortMode, descending);
+    }
+
+    const QDateTime nowUtc = QDateTime::currentDateTimeUtc();
+    QHash<QString, int> statusCounts;
+    QJsonArray itemArray;
+    for (const auto &it : filteredItems) {
         const QString st = liveStatusToString(it.liveStatus);
         statusCounts[st] += 1;
-        itemArray.append(QJsonObject{
+        const QString gKey = computeCliGroupKey(it, sortMode, groupArg, nowUtc);
+        QJsonObject io{
             {"id", it.id},
             {"name", it.name},
             {"category", it.category},
@@ -155,13 +309,20 @@ int cmdDiff(const QStringList &args, const SystemPaths &paths) {
             {"live_detail", it.liveDetail},
             {"install_supported", it.reinstall.supported},
             {"uninstall_supported", it.uninstall.supported},
-        });
+            {"drift_direction", it.driftDirection},
+            {"machine_created_at", formatIsoTimestamp(it.machineCreatedAt)},
+            {"machine_modified_at", formatIsoTimestamp(it.machineModifiedAt)},
+            {"machine_timestamp_source", it.machineTimestampSource},
+            {"manifest_added_at", formatIsoTimestamp(it.manifestAddedAt)},
+            {"manifest_updated_at", formatIsoTimestamp(it.manifestUpdatedAt)},
+        };
+        if (!gKey.isEmpty())
+            io.insert(QStringLiteral("section_group"), gKey);
+        itemArray.append(io);
     }
 
     QJsonArray stackArray;
-    for (const auto &st : reconciled.stacks) {
-        if (!portabilityMatchesFilter(st.portability, portabilityFilter))
-            continue;
+    for (const auto &st : filteredStacks) {
         stackArray.append(QJsonObject{
             {"id", st.id},
             {"name", st.name},
@@ -169,6 +330,9 @@ int cmdDiff(const QStringList &args, const SystemPaths &paths) {
             {"live_status", liveStatusToString(st.liveStatus)},
             {"installed_members", st.installedMemberCount},
             {"total_members", st.totalMemberCount},
+            {"drift_direction", st.driftDirection},
+            {"machine_modified_at", formatIsoTimestamp(st.latestMachineModifiedAt)},
+            {"manifest_updated_at", formatIsoTimestamp(st.latestManifestUpdatedAt)},
         });
     }
 
@@ -183,6 +347,8 @@ int cmdDiff(const QStringList &args, const SystemPaths &paths) {
             {"source_host", reconciled.machine.hostname},
             {"target_host", live.manifest.machine.hostname},
             {"total_items", filteredItems.size()},
+            {"sort_mode", sortModeToString(sortMode)},
+            {"sort_descending", descending},
             {"counts", countsObj},
             {"stacks", stackArray},
             {"items", itemArray},
@@ -198,10 +364,18 @@ int cmdDiff(const QStringList &args, const SystemPaths &paths) {
         << " differs=" << statusCounts.value("differs")
         << " removed_from_stock=" << statusCounts.value("removed_from_stock")
         << " manual_only=" << statusCounts.value("manual_only") << "\n";
+    QString lastGroup;
     for (const auto &it : filteredItems) {
+        const QString gKey = computeCliGroupKey(it, sortMode, groupArg, nowUtc);
+        if (!gKey.isEmpty() && gKey != lastGroup) {
+            lastGroup = gKey;
+            out << "\n[" << defaultSectionGroupLabel(gKey) << "]\n";
+        }
         out << "  [" << liveStatusToString(it.liveStatus) << "] " << it.id << " (" << it.category << ")";
         if (!it.liveDetail.isEmpty())
             out << " — " << it.liveDetail;
+        if (!it.driftDirection.isEmpty() && it.driftDirection != QLatin1String("in_sync"))
+            out << " [" << it.driftDirection << "]";
         out << "\n";
     }
     return 0;

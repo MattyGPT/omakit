@@ -632,6 +632,9 @@ private slots:
         item1.portability = omakit::Portability::Portable;
         item1.liveStatus = omakit::LiveStatus::Installed;
         item1.active = true;
+        item1.machineModifiedAt = QDateTime::currentDateTimeUtc();
+        item1.machineCreatedAt = item1.machineModifiedAt;
+        item1.machineTimestampSource = "pacman_log_install";
         item1.reinstall.supported = true;
         item1.reinstall.commands = {"omarchy pkg add ghostty"};
         item1.uninstall.supported = true;
@@ -647,6 +650,9 @@ private slots:
         item2.portability = omakit::Portability::Portable;
         item2.liveStatus = omakit::LiveStatus::Installed;
         item2.active = true;
+        item2.machineModifiedAt = QDateTime::currentDateTimeUtc().addDays(-2);
+        item2.machineCreatedAt = item2.machineModifiedAt;
+        item2.machineTimestampSource = "file_mtime";
         item2.source.stock = "foot";
         item2.source.current = "ghostty";
         item2.reinstall.supported = true;
@@ -756,6 +762,154 @@ private slots:
 
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
         QCoreApplication::removeTranslator(&translator);
+    }
+
+    void multiModeSortingGroupingPersistenceAndOverview() {
+        QTemporaryDir dir;
+        omakit::SystemPaths paths = omakit::SystemPaths::systemDefaults();
+        paths.homeDir = dir.path();
+        paths.stateDir = dir.path() + "/.local/state/omakit";
+        paths.backupDir = paths.stateDir + "/backups";
+
+        const QDateTime now = QDateTime::currentDateTimeUtc();
+
+        auto makeSnap = [&]() {
+            omakit::ScanSnapshot snap;
+            snap.manifest.machine.hostname = "SortBox";
+            snap.manifest.machine.omarchyVersion = "4.6.1-1";
+            snap.manifest.machine.omarchyChannel = "stable";
+            snap.manifest.generatedAt = omakit::formatIsoTimestamp(now);
+
+            omakit::CustomizationItem a;
+            a.id = "pkg:tool10";
+            a.name = "tool10";
+            a.category = "packages";
+            a.subcategory = "arch-repo";
+            a.source.type = "pacman-arch";
+            a.liveStatus = omakit::LiveStatus::Installed;
+            a.manifestIndex = 0;
+            a.machineCreatedAt = now.addDays(-40);
+            a.machineModifiedAt = now.addSecs(-600); // Today (upgraded)
+            a.manifestUpdatedAt = now.addDays(-5);
+            a.machineTimestampSource = "pacman_log_upgrade";
+            a.warnings = {"Requires administrator privileges"};
+            a.reinstall.supported = true;
+            a.reinstall.requiresElevation = true;
+            a.uninstall.supported = true;
+            a.uninstall.requiresElevation = true;
+
+            omakit::CustomizationItem b;
+            b.id = "config:hypr/bindings.lua";
+            b.name = "tool2";
+            b.category = "configs";
+            b.subcategory = "hypr";
+            b.source.type = "config-diff";
+            b.liveStatus = omakit::LiveStatus::Differs;
+            b.manifestIndex = 1;
+            b.machineCreatedAt = now.addDays(-3);
+            b.machineModifiedAt = now.addDays(-3); // This Week
+            b.manifestUpdatedAt = now.addSecs(-120); // Newest in manifest
+            b.machineTimestampSource = "file_mtime";
+            b.warnings = {"Modifies Hyprland session config — review before reverting or removing"};
+            b.uninstall.supported = true;
+
+            omakit::CustomizationItem c;
+            c.id = "pkg:unknown-ts";
+            c.name = "alpha-unrecorded";
+            c.category = "packages";
+            c.subcategory = "aur";
+            c.source.type = "pacman-aur";
+            c.liveStatus = omakit::LiveStatus::NotInstalled;
+            c.manifestIndex = 2;
+            // No timestamps set -> must ALWAYS stay pinned to bottom!
+            c.reinstall.supported = true;
+            c.warnings = {"Requires administrator privileges", "Removed directly without local backup — re-downloadable"};
+
+            snap.manifest.items = {a, b, c};
+            return snap;
+        };
+
+        FakeFilePicker picker;
+        {
+            Backend backend(paths, &picker, false);
+            backend.loadSnapshotForTesting(makeSnap());
+
+            // Default in This Box: machine_modified descending (Newest First) + groupingEnabled true
+            QCOMPARE(backend.sortMode(), QString("machine_modified"));
+            QVERIFY(backend.sortDescending());
+            QVERIFY(backend.groupingEnabled());
+
+            auto *proxy = static_cast<omakit::ItemFilterProxyModel *>(backend.itemsModel());
+            QCOMPARE(proxy->idAt(0), QString("pkg:tool10"));
+            QCOMPARE(proxy->idAt(1), QString("config:hypr/bindings.lua"));
+            QCOMPARE(proxy->idAt(2), QString("pkg:unknown-ts")); // unknown pinned to bottom
+
+            // Section keys & counts
+            QCOMPARE(proxy->data(proxy->index(0, 0), omakit::ItemListModel::SectionGroupKeyRole).toString(), QString("today"));
+            QCOMPARE(proxy->data(proxy->index(1, 0), omakit::ItemListModel::SectionGroupKeyRole).toString(), QString("this_week"));
+            QCOMPARE(proxy->data(proxy->index(2, 0), omakit::ItemListModel::SectionGroupKeyRole).toString(), QString("unrecorded"));
+            QCOMPARE(backend.sectionCount("today"), 1);
+            QCOMPARE(backend.sectionCount("unrecorded"), 1);
+
+            // Reverse direction (oldest first): unknown timestamp MUST STILL stay at the bottom!
+            backend.toggleSortDirection();
+            QVERIFY(!backend.sortDescending());
+            QCOMPARE(proxy->idAt(0), QString("config:hypr/bindings.lua"));
+            QCOMPARE(proxy->idAt(1), QString("pkg:tool10"));
+            QCOMPARE(proxy->idAt(2), QString("pkg:unknown-ts"));
+
+            // machine_added newest first -> tool2 (-3d) before tool10 (-40d), unknown last
+            backend.selectSortMode("machine_added");
+            QVERIFY(backend.sortDescending());
+            QCOMPARE(proxy->idAt(0), QString("config:hypr/bindings.lua"));
+            QCOMPARE(proxy->idAt(1), QString("pkg:tool10"));
+            QCOMPARE(proxy->idAt(2), QString("pkg:unknown-ts"));
+
+            // manifest_updated newest first -> bindings.lua (-2m) before tool10 (-5d)
+            backend.selectSortMode("manifest_updated");
+            QCOMPARE(proxy->idAt(0), QString("config:hypr/bindings.lua"));
+            QCOMPARE(proxy->idAt(1), QString("pkg:tool10"));
+
+            // Natural name sort: alpha-unrecorded < tool2 < tool10 (numeric mode!)
+            backend.selectSortMode("name");
+            QVERIFY(!backend.sortDescending());
+            QVERIFY(!backend.sortSupportsGrouping());
+            QCOMPARE(proxy->idAt(0), QString("pkg:unknown-ts"));
+            QCOMPARE(proxy->idAt(1), QString("config:hypr/bindings.lua"));
+            QCOMPARE(proxy->idAt(2), QString("pkg:tool10"));
+
+            // Status sort: differs -> not_installed -> installed
+            backend.selectSortMode("status");
+            QCOMPARE(proxy->idAt(0), QString("config:hypr/bindings.lua"));
+            QCOMPARE(proxy->idAt(1), QString("pkg:unknown-ts"));
+            QCOMPARE(proxy->idAt(2), QString("pkg:tool10"));
+
+            // High-risk warning distinction: routine admin notice alone is NOT high-risk
+            QVERIFY(!proxy->data(proxy->index(2, 0), omakit::ItemListModel::HasHighRiskWarningRole).toBool());
+            QVERIFY(proxy->data(proxy->index(0, 0), omakit::ItemListModel::HasHighRiskWarningRole).toBool());
+
+            // Overview summary counts
+            const QVariantMap ov = backend.overviewSummary();
+            QCOMPARE(ov.value("totalCount").toInt(), 3);
+            QCOMPARE(ov.value("changedTodayCount").toInt(), 1);
+            QCOMPARE(ov.value("changedThisWeekCount").toInt(), 2);
+            QCOMPARE(ov.value("unrecordedCount").toInt(), 1);
+
+            // Disable grouping -> empty sectionGroupKey
+            backend.setGroupingEnabled(false);
+            QCOMPARE(proxy->data(proxy->index(0, 0), omakit::ItemListModel::SectionGroupKeyRole).toString(), QString());
+
+            // Persist custom sort preference
+            backend.selectSortMode("category");
+            backend.setGroupingEnabled(false);
+        }
+
+        // Second Backend pointing at the same isolated temp stateDir loads saved preferences!
+        {
+            Backend backend2(paths, &picker, false);
+            QCOMPARE(backend2.sortMode(), QString("category"));
+            QVERIFY(!backend2.groupingEnabled());
+        }
     }
 };
 

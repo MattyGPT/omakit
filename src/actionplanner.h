@@ -14,20 +14,22 @@ public:
     explicit ActionPlanner(const SystemPaths &paths = SystemPaths::systemDefaults());
 
     // Build an execution plan for a single item (install, uninstall, disable, restore_stock).
+    // Set `runLiveCascadeCheck = false` for non-blocking UI preview paths where
+    // pacman -Rs --print is run asynchronously or served from a cache.
     ActionPlan planItem(const CustomizationItem &item, ActionKind action, const ScanSnapshot &live,
-                        const ManifestDocument &contextDoc) const;
+                        const ManifestDocument &contextDoc, bool runLiveCascadeCheck = true) const;
 
     // Build a multi-step dependency-ordered plan for a composite stack.
     // Uninstall runs in strict reverse order and excludes packages shared with
     // other active stacks or stock Omarchy base packages.
     ActionPlan planStack(const CompositeStack &stack, ActionKind action, const ScanSnapshot &live,
-                         const ManifestDocument &contextDoc) const;
+                         const ManifestDocument &contextDoc, bool runLiveCascadeCheck = true) const;
 
     // Combine and optimize multiple queued plans:
     // - batches consecutive Arch/Omarchy repo pacman -S / -Rns calls into ONE pkexec prompt
     // - orders installs: channel -> curated -> repo pkgs -> AUR -> mise -> themes -> plugins -> hooks -> webapps -> services -> defaults
     // - orders uninstalls in strict reverse
-    ActionPlan combineAndOptimize(const QList<ActionPlan> &plans) const;
+    ActionPlan combineAndOptimize(const QList<ActionPlan> &plans, bool runLiveCascadeCheck = true) const;
 
     // Unprivileged dry-run (`pacman -Rns --print`) returning packages that would
     // be removed if `packages` are dropped, flagging any stock base collisions.

@@ -84,6 +84,79 @@ Item {
                               .arg(ui.formatNumber(backend.walkthroughQueuedCount))
                               .arg(ui.formatNumber(backend.walkthroughSkippedCount))
                     }
+
+                    // Compact Walkthrough Order Switcher (Dependency | Active Sort)
+                    Rectangle {
+                        objectName: "walkthroughOrderSwitch"
+                        implicitWidth: wtOrderRow.implicitWidth + 4
+                        implicitHeight: 24
+                        radius: ui.pillRadius
+                        color: ui.recessedColor
+                        border.width: 1
+                        border.color: ui.borderColor
+
+                        RowLayout {
+                            id: wtOrderRow
+                            anchors.centerIn: parent
+                            spacing: 2
+
+                            Rectangle {
+                                implicitWidth: wtDepLbl.implicitWidth + 12
+                                implicitHeight: 20
+                                radius: ui.pillRadius
+                                color: backend.walkthroughOrderMode !== "active_sort" ? theme.accent : "transparent"
+
+                                HoverHandler { id: wtDepHover }
+
+                                Label {
+                                    id: wtDepLbl
+                                    anchors.centerIn: parent
+                                    text: qsTr("Guided")
+                                    font.pixelSize: ui.fontMicro
+                                    font.weight: backend.walkthroughOrderMode !== "active_sort" ? Font.DemiBold : Font.Normal
+                                    color: backend.walkthroughOrderMode !== "active_sort" ? theme.accentForeground : ui.secondaryText
+                                }
+
+                                ToolTip.visible: wtDepHover.hovered
+                                ToolTip.delay: 450
+                                ToolTip.text: qsTr("Stacks first, then category dependency order")
+
+                                MouseArea {
+                                    anchors.fill: parent
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: backend.walkthroughOrderMode = "dependency"
+                                }
+                            }
+
+                            Rectangle {
+                                implicitWidth: wtSortLbl.implicitWidth + 12
+                                implicitHeight: 20
+                                radius: ui.pillRadius
+                                color: backend.walkthroughOrderMode === "active_sort" ? theme.accent : "transparent"
+
+                                HoverHandler { id: wtSortHover }
+
+                                Label {
+                                    id: wtSortLbl
+                                    anchors.centerIn: parent
+                                    text: qsTr("Active Sort")
+                                    font.pixelSize: ui.fontMicro
+                                    font.weight: backend.walkthroughOrderMode === "active_sort" ? Font.DemiBold : Font.Normal
+                                    color: backend.walkthroughOrderMode === "active_sort" ? theme.accentForeground : ui.secondaryText
+                                }
+
+                                ToolTip.visible: wtSortHover.hovered
+                                ToolTip.delay: 450
+                                ToolTip.text: qsTr("Follow current list sort order (%1)").arg(ui.sortModeLabel(backend.sortMode))
+
+                                MouseArea {
+                                    anchors.fill: parent
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: backend.walkthroughOrderMode = "active_sort"
+                                }
+                            }
+                        }
+                    }
                 }
 
                 ProgressBar {

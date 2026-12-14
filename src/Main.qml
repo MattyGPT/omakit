@@ -27,8 +27,8 @@ ApplicationWindow {
     property bool contentReady: false
     property bool forceQuit: false
 
-    // Single-key shortcuts are disabled whenever a text field or modal dialog owns input.
-    readonly property bool typing: filterBar.searchFocused || dialogs.anyOpen
+    // Single-key shortcuts are disabled whenever a text field, dropdown, or modal owns input.
+    readonly property bool typing: filterBar.searchFocused || filterBar.popupOpen || overviewPopup.opened || dialogs.anyOpen
 
     // Keep root content hidden briefly until Hyprland finishes initial window sizing
     // (prevents first-frame layout jumps while staying instant offscreen).
@@ -89,10 +89,14 @@ ApplicationWindow {
         readonly property color subtleFill: Qt.rgba(theme.foreground.r, theme.foreground.g, theme.foreground.b, theme.light ? 0.055 : 0.065)
         readonly property color secondaryText: Qt.rgba(theme.foreground.r, theme.foreground.g, theme.foreground.b, 0.72)
         readonly property color tertiaryText: Qt.rgba(theme.foreground.r, theme.foreground.g, theme.foreground.b, 0.52)
-        readonly property color greenColor: theme.colors.green !== undefined ? theme.colors.green : "#9ece6a"
-        readonly property color redColor: theme.colors.red !== undefined ? theme.colors.red : "#f7768e"
-        readonly property color yellowColor: theme.colors.yellow !== undefined ? theme.colors.yellow : "#e0af68"
-        readonly property color cyanColor: theme.colors.cyan !== undefined ? theme.colors.cyan : "#7dcfff"
+        readonly property color rawGreenColor: theme.colors.green !== undefined ? theme.colors.green : "#9ece6a"
+        readonly property color rawRedColor: theme.colors.red !== undefined ? theme.colors.red : "#f7768e"
+        readonly property color rawYellowColor: theme.colors.yellow !== undefined ? theme.colors.yellow : "#e0af68"
+        readonly property color rawCyanColor: theme.colors.cyan !== undefined ? theme.colors.cyan : "#7dcfff"
+        readonly property color greenColor: readableSemantic(rawGreenColor)
+        readonly property color redColor: readableSemantic(rawRedColor)
+        readonly property color yellowColor: readableSemantic(rawYellowColor)
+        readonly property color cyanColor: readableSemantic(rawCyanColor)
         readonly property color selectionColor: theme.colors.selection !== undefined
                                                 ? theme.colors.selection
                                                 : Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.22)
@@ -109,6 +113,18 @@ ApplicationWindow {
 
         function alpha(c, a) {
             return Qt.rgba(c.r, c.g, c.b, a)
+        }
+
+        function readableSemantic(c) {
+            if (!theme.light)
+                return c
+            const lin = function(v) { return v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4) }
+            const lum = 0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+            if (lum > 0.34)
+                return Qt.darker(c, 1.38)
+            if (lum > 0.24)
+                return Qt.darker(c, 1.18)
+            return c
         }
 
         function contrastFor(c) {
@@ -130,6 +146,170 @@ ApplicationWindow {
             if (isNaN(dt.getTime()))
                 return iso
             return dt.toLocaleString(Qt.locale(), Locale.ShortFormat)
+        }
+
+        function formatRelativeTime(iso) {
+            void themeUi.lang
+            if (!iso)
+                return ""
+            const dt = new Date(iso)
+            if (isNaN(dt.getTime()))
+                return iso
+            const now = new Date()
+            const diffMs = now.getTime() - dt.getTime()
+            if (diffMs < 0)
+                return dt.toLocaleDateString(Qt.locale(), Locale.ShortFormat)
+            const mins = Math.floor(diffMs / 60000)
+            if (mins < 2)
+                return qsTr("Just now")
+            if (mins < 60)
+                return qsTr("%Ln min ago", "", mins)
+            const hours = Math.floor(mins / 60)
+            if (hours < 24)
+                return qsTr("%Ln hr ago", "", hours)
+            const days = Math.floor(hours / 24)
+            if (days === 1)
+                return qsTr("Yesterday")
+            if (days < 14)
+                return qsTr("%Ln days ago", "", days)
+            if (dt.getFullYear() === now.getFullYear())
+                return Qt.formatDate(dt, "MMM d")
+            return dt.toLocaleDateString(Qt.locale(), Locale.ShortFormat)
+        }
+
+        function formatDeltaBadge(machineIso, manifestIso, driftDir) {
+            void themeUi.lang
+            if (driftDir === "in_sync")
+                return qsTr("In sync")
+            const m1 = machineIso ? new Date(machineIso) : null
+            const m2 = manifestIso ? new Date(manifestIso) : null
+            let span = ""
+            if (m1 && m2 && !isNaN(m1.getTime()) && !isNaN(m2.getTime())) {
+                const absMins = Math.max(1, Math.round(Math.abs(m1.getTime() - m2.getTime()) / 60000))
+                if (absMins < 60)
+                    span = qsTr("%1m").arg(formatNumber(absMins))
+                else if (absMins < 1440)
+                    span = qsTr("%1h").arg(formatNumber(Math.round(absMins / 60)))
+                else if (absMins < 1440 * 21)
+                    span = qsTr("%1d").arg(formatNumber(Math.round(absMins / 1440)))
+                else
+                    span = qsTr("%1w").arg(formatNumber(Math.round(absMins / (1440 * 7))))
+            }
+            if (driftDir === "machine_newer")
+                return span ? qsTr("Machine newer (+%1)").arg(span) : qsTr("Machine newer")
+            if (driftDir === "manifest_newer")
+                return span ? qsTr("Manifest newer (+%1)").arg(span) : qsTr("Manifest newer")
+            if (driftDir === "only_machine")
+                return qsTr("Only on machine")
+            if (driftDir === "only_manifest")
+                return qsTr("Only in manifest")
+            return ""
+        }
+
+        function sortModeLabel(mode) {
+            void themeUi.lang
+            if (mode === "machine_modified") return qsTr("Machine Modified")
+            if (mode === "machine_added") return qsTr("Machine Added")
+            if (mode === "manifest_updated") return qsTr("Manifest Updated")
+            if (mode === "manifest_order") return qsTr("Manifest Order")
+            if (mode === "status") return qsTr("Status / Drift")
+            if (mode === "category") return qsTr("Category")
+            if (mode === "name") return qsTr("Name")
+            if (mode === "risk") return qsTr("Impact / Risk")
+            if (mode === "source") return qsTr("Source")
+            return mode
+        }
+
+        function sectionGroupLabel(key) {
+            void themeUi.lang
+            if (key === "") return ""
+            if (key === "today") return qsTr("Today")
+            if (key === "yesterday") return qsTr("Yesterday")
+            if (key === "this_week") return qsTr("This Week")
+            if (key === "this_month") return qsTr("This Month")
+            if (key === "older") return qsTr("Older")
+            if (key === "unrecorded") return qsTr("Unrecorded")
+            if (key === "high_risk") return qsTr("High Risk")
+            if (key === "manual") return qsTr("Manual")
+            if (key === "elevated") return qsTr("Elevated (root)")
+            if (key === "safe") return qsTr("Standard")
+            if (key === "installed" || key === "not_installed" || key === "differs"
+                || key === "removed_from_stock" || key === "manual_only" || key === "unknown")
+                return statusLabel(key, true, false)
+            const catLbl = categoryLabel(key)
+            if (catLbl !== key)
+                return catLbl
+            return sourceTypeLabel(key)
+        }
+
+        function timestampSourceLabel(src) {
+            void themeUi.lang
+            if (src === "pacman_log_install") return qsTr("Installed via pacman")
+            if (src === "pacman_log_upgrade") return qsTr("Upgraded via pacman")
+            if (src === "pacman_log_remove") return qsTr("Removed via pacman")
+            if (src === "pacman_db") return qsTr("Pacman package database")
+            if (src === "file_mtime") return qsTr("File modified time")
+            if (src === "git_head_mtime") return qsTr("Git repository HEAD")
+            if (src === "git_dirty_mtime") return qsTr("Uncommitted local git edit")
+            if (src === "systemd_wants_symlink") return qsTr("Systemd unit enabled")
+            if (src === "mise_install_dir") return qsTr("Mise runtime directory")
+            return qsTr("Detected locally")
+        }
+
+        function sourceTypeLabel(src) {
+            void themeUi.lang
+            if (src === "pacman-arch") return qsTr("Arch Repo")
+            if (src === "pacman-omarchy") return qsTr("Omarchy Repo")
+            if (src === "pacman-aur") return qsTr("AUR")
+            if (src === "omarchy-config") return qsTr("Config File")
+            if (src === "omarchy-default") return qsTr("Omarchy Default")
+            if (src === "git-plugin") return qsTr("Git Plugin")
+            if (src === "local-plugin") return qsTr("Local Plugin")
+            if (src === "git-theme") return qsTr("Git Theme")
+            if (src === "local-theme") return qsTr("Local Theme")
+            if (src === "systemd-user") return qsTr("User Service")
+            if (src === "systemd-system") return qsTr("System Service")
+            if (src === "mise") return qsTr("Mise Runtime")
+            if (src === "local-binary") return qsTr("Local Binary")
+            if (src === "webapp") return qsTr("Web App")
+            if (src === "hook") return qsTr("Hook")
+            return src
+        }
+
+        function subcategoryLabel(sub) {
+            void themeUi.lang
+            if (sub === "arch-repo") return qsTr("Arch Repo")
+            if (sub === "omarchy-repo") return qsTr("Omarchy Repo")
+            if (sub === "aur") return qsTr("AUR")
+            if (sub === "removed-stock") return qsTr("Removed Stock")
+            if (sub === "legacy-omarchy-iso") return qsTr("Legacy ISO")
+            if (sub === "git-plugin") return qsTr("Git Plugin")
+            if (sub === "local-plugin") return qsTr("Local Plugin")
+            if (sub === "git-theme") return qsTr("Git Theme")
+            if (sub === "local-theme") return qsTr("Local Theme")
+            if (sub === "user") return qsTr("User")
+            if (sub === "system") return qsTr("System")
+            return sub
+        }
+
+        function localizedSubtitle(isStack, category, subcategory, version, stockVal, currentVal,
+                                   installedCount, memberCount, fallbackSubtitle) {
+            void themeUi.lang
+            if (isStack) {
+                if (memberCount > 0)
+                    return qsTr("Stack · %1 / %2").arg(formatNumber(installedCount)).arg(formatNumber(memberCount))
+                return qsTr("Composite Stack")
+            }
+            const arrow = win.rightToLeft ? "←" : "→"
+            if (category === "defaults" && stockVal && currentVal)
+                return qsTr("%1 · %2 %3 %4").arg(categoryLabel(category)).arg(stockVal).arg(arrow).arg(currentVal)
+            if (version && subcategory)
+                return qsTr("%1 · %2").arg(subcategoryLabel(subcategory)).arg(version)
+            if (subcategory)
+                return qsTr("%1 · %2").arg(categoryLabel(category)).arg(subcategoryLabel(subcategory))
+            if (category)
+                return categoryLabel(category)
+            return fallbackSubtitle || ""
         }
 
         function categoryLabel(cat) {
@@ -245,6 +425,8 @@ ApplicationWindow {
     Shortcut { sequence: "0"; enabled: !win.typing; onActivated: backend.resetFilters() }
     Shortcut { sequence: "T"; enabled: !win.typing && win.mode === 0; onActivated: backend.stacksScope = !backend.stacksScope }
     Shortcut { sequence: "C"; enabled: !win.typing && win.mode === 0; onActivated: filterBar.openCategoryPopup() }
+    Shortcut { sequence: "O"; enabled: !win.typing && win.mode === 0; onActivated: filterBar.openSortPopup() }
+    Shortcut { sequence: "Shift+O"; enabled: !win.typing && win.mode === 0; onActivated: backend.toggleSortDirection() }
 
     Shortcut { sequence: "W"; enabled: !win.typing; onActivated: win.mode === 0 ? win.enterWalkthrough() : win.exitWalkthrough() }
     Shortcut { sequence: "S"; enabled: !win.typing && win.mode === 1; onActivated: backend.walkthroughSkipAndNext() }
@@ -270,6 +452,14 @@ ApplicationWindow {
         onActivated: {
             if (dialogs.closeTopPopup())
                 return
+            if (overviewPopup.opened) {
+                overviewPopup.close()
+                return
+            }
+            if (filterBar.popupOpen) {
+                filterBar.closePopups()
+                return
+            }
             if (queueDrawer.preflightPending) {
                 queueDrawer.cancelPreflight()
                 return
@@ -308,18 +498,47 @@ ApplicationWindow {
                     anchors.rightMargin: 12
                     spacing: 10
 
-                    // Source Context Pill (This Box vs Imported Manifest)
+                    // Source Context Pill (This Box vs Imported Manifest) — clickable for Machine Overview
                     Rectangle {
-                        implicitWidth: sourcePillRow.implicitWidth + 18
+                        id: sourcePill
+                        objectName: "sourceContextPill"
+                        Layout.maximumWidth: Math.max(180, Math.min(340, win.width - 540))
+                        implicitWidth: Math.min(Layout.maximumWidth, sourcePillRow.implicitWidth + 18)
                         implicitHeight: 28
                         radius: themeUi.pillRadius
-                        color: backend.importedMode ? themeUi.alpha(theme.accent, themeUi.pillAlpha) : themeUi.controlFill
+                        color: {
+                            if (overviewPopup.opened)
+                                return themeUi.alpha(theme.accent, themeUi.pillAlpha + 0.06)
+                            if (backend.importedMode)
+                                return sourcePillHover.hovered
+                                       ? themeUi.alpha(theme.accent, themeUi.pillAlpha + 0.04)
+                                       : themeUi.alpha(theme.accent, themeUi.pillAlpha)
+                            return sourcePillHover.hovered ? themeUi.subtleFill : themeUi.controlFill
+                        }
                         border.width: 1
-                        border.color: backend.importedMode ? themeUi.alpha(theme.accent, 0.45) : themeUi.controlBorder
+                        border.color: (backend.importedMode || overviewPopup.opened)
+                                      ? themeUi.alpha(theme.accent, 0.45)
+                                      : themeUi.controlBorder
+
+                        HoverHandler { id: sourcePillHover }
+
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: overviewPopup.opened ? overviewPopup.close() : overviewPopup.open()
+                        }
+
+                        ToolTip.visible: sourcePillHover.hovered && !overviewPopup.opened
+                        ToolTip.delay: 450
+                        ToolTip.text: backend.sourceTimestamp
+                                      ? qsTr("Machine overview · %1").arg(themeUi.formatTimestamp(backend.sourceTimestamp))
+                                      : qsTr("Click for machine overview")
 
                         RowLayout {
                             id: sourcePillRow
-                            anchors.centerIn: parent
+                            anchors.fill: parent
+                            anchors.leftMargin: 9
+                            anchors.rightMargin: 9
                             spacing: 6
 
                             Rectangle {
@@ -331,12 +550,21 @@ ApplicationWindow {
 
                             Label {
                                 objectName: "sourceContextLabel"
+                                Layout.fillWidth: true
+                                elide: Text.ElideRight
                                 text: backend.importedMode
                                       ? qsTr("Manifest: %1").arg(backend.sourceHost)
                                       : qsTr("This Box: %1").arg(backend.sourceHost)
                                 font.pixelSize: themeUi.fontCaption
                                 font.weight: Font.DemiBold
                                 color: theme.foreground
+                            }
+
+                            Label {
+                                visible: backend.sourceTimestamp.length > 0 && win.width >= 920
+                                text: themeUi.formatRelativeTime(backend.sourceTimestamp)
+                                font.pixelSize: themeUi.fontMicro
+                                color: themeUi.tertiaryText
                             }
 
                             Label {
@@ -350,7 +578,11 @@ ApplicationWindow {
                                     anchors.fill: parent
                                     anchors.margins: -4
                                     cursorShape: Qt.PointingHandCursor
-                                    onClicked: backend.returnToLocalAudit()
+                                    onClicked: function(mouse) {
+                                        mouse.accepted = true
+                                        overviewPopup.close()
+                                        backend.returnToLocalAudit()
+                                    }
                                 }
                             }
                         }
@@ -687,6 +919,365 @@ ApplicationWindow {
                 Layout.fillWidth: true
                 ui: themeUi
                 rightToLeft: win.rightToLeft
+            }
+        }
+    }
+
+    // === Machine Overview Popover (triggered by clicking top-left Source Pill) ===
+    Popup {
+        id: overviewPopup
+        objectName: "overviewPopup"
+        x: win.rightToLeft ? Math.max(12, win.width - width - 12) : 12
+        y: 52
+        width: Math.min(440, win.width - 24)
+        modal: false
+        focus: true
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        padding: 16
+        font.family: themeUi.uiFont
+
+        readonly property var ov: backend.overviewSummary || ({})
+        readonly property var categoryRows: {
+            const byCat = ov.byCategory || ({})
+            const rows = []
+            for (const key in byCat) {
+                if (byCat[key] > 0)
+                    rows.push({ id: key, count: byCat[key] })
+            }
+            rows.sort(function(a, b) {
+                if (b.count !== a.count)
+                    return b.count - a.count
+                return a.id < b.id ? -1 : (a.id > b.id ? 1 : 0)
+            })
+            return rows
+        }
+
+        background: Rectangle {
+            color: theme.background
+            border.color: themeUi.selectionColor
+            border.width: 1
+            radius: theme.radius
+        }
+
+        contentItem: ColumnLayout {
+            spacing: 12
+            LayoutMirroring.enabled: win.rightToLeft
+            LayoutMirroring.childrenInherit: true
+
+            // Header: Host + Omarchy Version / Channel
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 2
+
+                    Label {
+                        Layout.fillWidth: true
+                        elide: Text.ElideRight
+                        text: backend.importedMode
+                              ? qsTr("Manifest: %1").arg(backend.sourceHost)
+                              : qsTr("This Box: %1").arg(backend.sourceHost)
+                        font.pixelSize: themeUi.fontHeading
+                        font.weight: Font.DemiBold
+                        color: theme.foreground
+                    }
+
+                    Label {
+                        Layout.fillWidth: true
+                        elide: Text.ElideRight
+                        visible: text.length > 0
+                        font.pixelSize: themeUi.fontCaption
+                        color: themeUi.secondaryText
+                        text: {
+                            const parts = []
+                            if (backend.omarchyVersion)
+                                parts.push(qsTr("Omarchy %1").arg(backend.omarchyVersion))
+                            if (backend.omarchyChannel)
+                                parts.push(backend.omarchyChannel)
+                            if (backend.sourceTimestamp)
+                                parts.push(themeUi.formatTimestamp(backend.sourceTimestamp))
+                            return parts.join(" · ")
+                        }
+                    }
+                }
+
+                OmakitButton {
+                    visible: backend.importedMode
+                    compact: true
+                    text: qsTr("Back to This Box")
+                    onClicked: {
+                        overviewPopup.close()
+                        backend.returnToLocalAudit()
+                    }
+                }
+            }
+
+            // Manifest path chip (when viewing an external manifest)
+            Rectangle {
+                visible: backend.importedMode && backend.sourceManifestPath.length > 0
+                Layout.fillWidth: true
+                implicitHeight: manifestPathLbl.implicitHeight + 10
+                radius: themeUi.pillRadius
+                color: themeUi.recessedColor
+                border.width: 1
+                border.color: themeUi.borderColor
+
+                Label {
+                    id: manifestPathLbl
+                    anchors.fill: parent
+                    anchors.leftMargin: 8
+                    anchors.rightMargin: 8
+                    verticalAlignment: Text.AlignVCenter
+                    elide: Text.ElideMiddle
+                    font.family: themeUi.monoFont
+                    font.pixelSize: themeUi.fontMicro
+                    color: themeUi.secondaryText
+                    LayoutMirroring.enabled: false
+                    text: backend.sourceManifestPath
+                }
+
+                MouseArea {
+                    anchors.fill: parent
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: backend.revealPath(backend.sourceManifestPath)
+                }
+            }
+
+            Rectangle {
+                Layout.fillWidth: true
+                Layout.preferredHeight: 1
+                color: themeUi.borderColor
+            }
+
+            // Plain-language totals & recent activity metrics
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+
+                Repeater {
+                    model: [
+                        {
+                            value: Number(overviewPopup.ov.totalCount || backend.totalItemCount),
+                            label: qsTr("Customizations"),
+                            color: theme.foreground
+                        },
+                        {
+                            value: Number(overviewPopup.ov.changedTodayCount || 0),
+                            label: qsTr("Today"),
+                            color: Number(overviewPopup.ov.changedTodayCount || 0) > 0 ? theme.accent : themeUi.secondaryText
+                        },
+                        {
+                            value: Number(overviewPopup.ov.changedThisWeekCount || 0),
+                            label: qsTr("This Week"),
+                            color: Number(overviewPopup.ov.changedThisWeekCount || 0) > 0 ? themeUi.greenColor : themeUi.secondaryText
+                        },
+                        {
+                            value: Number(overviewPopup.ov.highRiskCount || 0),
+                            label: qsTr("High Risk"),
+                            color: Number(overviewPopup.ov.highRiskCount || 0) > 0 ? themeUi.yellowColor : themeUi.secondaryText
+                        }
+                    ]
+
+                    delegate: Rectangle {
+                        required property var modelData
+                        Layout.fillWidth: true
+                        implicitHeight: 48
+                        radius: themeUi.pillRadius
+                        color: themeUi.recessedColor
+                        border.width: 1
+                        border.color: themeUi.borderColor
+
+                        ColumnLayout {
+                            anchors.centerIn: parent
+                            spacing: 1
+
+                            Label {
+                                Layout.alignment: Qt.AlignHCenter
+                                text: themeUi.formatNumber(modelData.value)
+                                font.pixelSize: themeUi.fontHeading
+                                font.weight: Font.DemiBold
+                                color: modelData.color
+                            }
+                            Label {
+                                Layout.alignment: Qt.AlignHCenter
+                                text: modelData.label
+                                font.pixelSize: themeUi.fontMicro
+                                color: themeUi.secondaryText
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Most recent change highlight
+            Label {
+                Layout.fillWidth: true
+                visible: Boolean(overviewPopup.ov.mostRecentItemName && overviewPopup.ov.mostRecentChangeAt)
+                wrapMode: Text.Wrap
+                font.pixelSize: themeUi.fontCaption
+                color: themeUi.secondaryText
+                text: qsTr("Latest change: %1 (%2)")
+                      .arg(String(overviewPopup.ov.mostRecentItemName || ""))
+                      .arg(themeUi.formatRelativeTime(String(overviewPopup.ov.mostRecentChangeAt || "")))
+            }
+
+            // Status Breakdown (clickable to filter)
+            ColumnLayout {
+                Layout.fillWidth: true
+                spacing: 6
+
+                Label {
+                    text: qsTr("By Status")
+                    font.pixelSize: themeUi.fontMicro
+                    font.weight: Font.DemiBold
+                    font.capitalization: Font.AllUppercase
+                    font.letterSpacing: 0.8
+                    color: themeUi.tertiaryText
+                }
+
+                Flow {
+                    Layout.fillWidth: true
+                    spacing: 5
+
+                    Repeater {
+                        model: [
+                            { id: "not_installed", label: qsTr("Missing"), count: backend.missingCount, color: theme.accent },
+                            { id: "differs", label: qsTr("Differs"), count: backend.differsCount, color: themeUi.yellowColor },
+                            { id: "installed", label: qsTr("Installed"), count: backend.installedCount, color: themeUi.greenColor },
+                            { id: "removed_from_stock", label: qsTr("Removed"), count: backend.removedStockCount, color: themeUi.redColor },
+                            { id: "manual_only", label: qsTr("Manual"), count: backend.manualCount, color: themeUi.secondaryText }
+                        ]
+
+                        delegate: Rectangle {
+                            required property var modelData
+                            visible: modelData.count > 0
+                            implicitWidth: ovStLbl.implicitWidth + 12
+                            implicitHeight: 22
+                            radius: themeUi.pillRadius
+                            color: ovStHover.hovered
+                                   ? themeUi.alpha(modelData.color, themeUi.pillAlpha + 0.08)
+                                   : themeUi.alpha(modelData.color, themeUi.pillAlpha)
+                            border.width: 1
+                            border.color: themeUi.alpha(modelData.color, 0.4)
+
+                            HoverHandler { id: ovStHover }
+
+                            Label {
+                                id: ovStLbl
+                                anchors.centerIn: parent
+                                text: qsTr("%1 %2").arg(modelData.label).arg(themeUi.formatNumber(modelData.count))
+                                font.pixelSize: themeUi.fontCaption
+                                color: modelData.color
+                            }
+
+                            MouseArea {
+                                anchors.fill: parent
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: {
+                                    if (win.mode === 1)
+                                        win.exitWalkthrough()
+                                    backend.statusFilter = modelData.id
+                                    overviewPopup.close()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Category Breakdown (clickable to filter)
+            ColumnLayout {
+                Layout.fillWidth: true
+                visible: overviewPopup.categoryRows.length > 0
+                spacing: 6
+
+                Label {
+                    text: qsTr("By Category")
+                    font.pixelSize: themeUi.fontMicro
+                    font.weight: Font.DemiBold
+                    font.capitalization: Font.AllUppercase
+                    font.letterSpacing: 0.8
+                    color: themeUi.tertiaryText
+                }
+
+                Flow {
+                    Layout.fillWidth: true
+                    spacing: 5
+
+                    Repeater {
+                        model: overviewPopup.categoryRows
+
+                        delegate: Rectangle {
+                            required property var modelData
+                            implicitWidth: ovCatLbl.implicitWidth + 12
+                            implicitHeight: 22
+                            radius: themeUi.pillRadius
+                            color: ovCatHover.hovered ? themeUi.subtleFill : themeUi.controlFill
+                            border.width: 1
+                            border.color: themeUi.borderColor
+
+                            HoverHandler { id: ovCatHover }
+
+                            Label {
+                                id: ovCatLbl
+                                anchors.centerIn: parent
+                                text: qsTr("%1 (%2)").arg(themeUi.categoryLabel(modelData.id)).arg(themeUi.formatNumber(modelData.count))
+                                font.pixelSize: themeUi.fontCaption
+                                color: theme.foreground
+                            }
+
+                            MouseArea {
+                                anchors.fill: parent
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: {
+                                    if (win.mode === 1)
+                                        win.exitWalkthrough()
+                                    backend.stacksScope = false
+                                    backend.categoryFilter = modelData.id
+                                    overviewPopup.close()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Portability Footer Summary
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+
+                Label {
+                    Layout.fillWidth: true
+                    elide: Text.ElideRight
+                    font.pixelSize: themeUi.fontMicro
+                    color: themeUi.tertiaryText
+                    text: qsTr("Portable %1 · Personal %2 · Machine %3")
+                          .arg(themeUi.formatNumber(backend.portableCount))
+                          .arg(themeUi.formatNumber(backend.personalCount))
+                          .arg(themeUi.formatNumber(backend.machineSpecificCount))
+                }
+
+                Label {
+                    visible: backend.totalStackCount > 0
+                    font.pixelSize: themeUi.fontMicro
+                    color: theme.accent
+                    text: qsTr("Stacks (%1)").arg(themeUi.formatNumber(backend.totalStackCount))
+
+                    MouseArea {
+                        anchors.fill: parent
+                        anchors.margins: -3
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            if (win.mode === 1)
+                                win.exitWalkthrough()
+                            backend.stacksScope = true
+                            overviewPopup.close()
+                        }
+                    }
+                }
             }
         }
     }

@@ -174,7 +174,10 @@ Rectangle {
             id: pfBanner
             visible: root.expanded && root.preflightPending
             Layout.fillWidth: true
-            readonly property color pfColor: backend.hasDestructiveQueued ? ui.redColor : ui.yellowColor
+            readonly property bool pfBlocked: Boolean(root.preflightData && root.preflightData.blockedByStockBase)
+            readonly property var pfStockHits: (root.preflightData && root.preflightData.stockBaseHits) ? root.preflightData.stockBaseHits : []
+            readonly property var pfCascades: (root.preflightData && root.preflightData.cascadeRemovals) ? root.preflightData.cascadeRemovals : []
+            readonly property color pfColor: (pfBlocked || backend.hasDestructiveQueued) ? ui.redColor : ui.yellowColor
             implicitHeight: pfRow.implicitHeight + 18
             color: ui.alpha(pfColor, ui.pillAlpha)
 
@@ -194,7 +197,7 @@ Rectangle {
 
                 ColumnLayout {
                     Layout.fillWidth: true
-                    spacing: 3
+                    spacing: 4
 
                     Label {
                         Layout.fillWidth: true
@@ -202,10 +205,34 @@ Rectangle {
                         font.pixelSize: ui.fontCaption
                         font.bold: true
                         color: pfBanner.pfColor
-                        text: qsTr("Confirm Execution: %1 steps (%2 elevated, backups saved to %3)")
-                              .arg(ui.formatNumber(root.preflightData.jobCount || backend.queuedCount))
-                              .arg(ui.formatNumber(root.preflightData.elevatedCount || backend.elevatedQueuedCount))
-                              .arg(String(root.preflightData.backupDir || backend.defaultBackupDir))
+                        text: pfBanner.pfBlocked
+                              ? qsTr("Blocked: removing this would remove protected stock Omarchy packages.")
+                              : qsTr("Confirm Execution: %1 steps (%2 elevated, backups saved to %3)")
+                                .arg(ui.formatNumber(root.preflightData.jobCount || backend.queuedCount))
+                                .arg(ui.formatNumber(root.preflightData.elevatedCount || backend.elevatedQueuedCount))
+                                .arg(String(root.preflightData.backupDir || backend.defaultBackupDir))
+                    }
+
+                    Label {
+                        Layout.fillWidth: true
+                        visible: pfBanner.pfStockHits.length > 0
+                        wrapMode: Text.Wrap
+                        font.family: ui.monoFont
+                        font.pixelSize: ui.fontCaption
+                        color: ui.redColor
+                        LayoutMirroring.enabled: false
+                        text: qsTr("Protected stock packages: %1").arg(pfBanner.pfStockHits.join(", "))
+                    }
+
+                    Label {
+                        Layout.fillWidth: true
+                        visible: pfBanner.pfCascades.length > 0
+                        wrapMode: Text.Wrap
+                        font.family: ui.monoFont
+                        font.pixelSize: ui.fontCaption
+                        color: theme.foreground
+                        LayoutMirroring.enabled: false
+                        text: qsTr("Dependent packages also removed: %1").arg(pfBanner.pfCascades.join(", "))
                     }
 
                     Label {
@@ -226,9 +253,11 @@ Rectangle {
 
                 OmakitButton {
                     id: pfConfirmBtn
+                    objectName: "queuePreflightConfirmBtn"
                     compact: true
                     highlighted: true
-                    danger: backend.hasDestructiveQueued
+                    enabled: !pfBanner.pfBlocked
+                    danger: pfBanner.pfBlocked || backend.hasDestructiveQueued
                     text: qsTr("Confirm & Run")
                     onClicked: root.confirmPreflightRun()
                 }
