@@ -11,11 +11,19 @@ Item {
 
     signal requestRunAction(string id, bool isStack, string actionKind, string title)
     signal requestOpenBackups()
+    signal requestPreviewBackup(string backupId)
+    signal noteEditingDone()
+
+    readonly property bool noteFocused: noteField.activeFocus
 
     // 0 = Install, 1 = Uninstall / Revert. Flipped by U shortcut.
     property int commandTab: 0
+    // 0 = This Box vs Manifest (when liveDiffText exists), 1 = Manifest/Machine vs Stock.
+    property int diffSourceTab: 0
     property bool diffExpanded: false
     property bool copiedFlash: false
+    property bool diffCopiedFlash: false
+    property bool noteSavedFlash: false
 
     readonly property var detail: backend.selectedDetail || ({})
     readonly property bool hasSelection: Boolean(detail && detail.id && String(detail.id).length > 0)
@@ -24,6 +32,14 @@ Item {
     readonly property string primaryAction: detail.primaryAction ? String(detail.primaryAction) : "manual"
     readonly property bool primaryIsDestructive: primaryAction === "uninstall" || primaryAction === "disable"
     readonly property bool isAur: detail.subcategory === "aur" || detail.sourceType === "pacman-aur"
+
+    readonly property string plainSummaryText: detail.plainSummary ? String(detail.plainSummary) : ""
+    readonly property var safetyObj: (detail && detail.safetySummary) ? detail.safetySummary : ({})
+    readonly property string safetyImpactText: safetyObj.impactText ? String(safetyObj.impactText) : ""
+    readonly property string safetyReversibilityText: safetyObj.reversibilityText ? String(safetyObj.reversibilityText) : ""
+    readonly property string lastAppliedAt: detail.lastAppliedAt ? String(detail.lastAppliedAt) : ""
+    readonly property string lastAppliedAction: detail.lastAppliedAction ? String(detail.lastAppliedAction) : ""
+    readonly property string lastBackupId: detail.lastBackupId ? String(detail.lastBackupId) : ""
 
     readonly property var installCmds: (detail && detail.installCommands) ? detail.installCommands : []
     readonly property var uninstallCmds: (detail && detail.uninstallCommands) ? detail.uninstallCommands : []
@@ -34,6 +50,8 @@ Item {
                                           : (detail.uninstallNotes ? String(detail.uninstallNotes) : "")
 
     readonly property var itemBackups: {
+        if (detail && detail.itemBackups && detail.itemBackups.length > 0)
+            return detail.itemBackups
         const list = backend.recentBackups || []
         const target = detail && detail.id ? String(detail.id) : ""
         if (!target)
@@ -46,11 +64,20 @@ Item {
         return out
     }
 
-    readonly property var diffLinesAll: {
-        const txt = detail && detail.diffText ? String(detail.diffText) : ""
-        return txt.length > 0 ? txt.split("\n") : []
-    }
-    readonly property var diffLinesShown: diffExpanded ? diffLinesAll : diffLinesAll.slice(0, 40)
+    readonly property string stockDiffText: detail && detail.diffText ? String(detail.diffText) : ""
+    readonly property string liveDiffText: detail && detail.liveDiffText ? String(detail.liveDiffText) : ""
+    readonly property bool hasLiveDiff: liveDiffText.length > 0
+    readonly property bool hasStockDiff: stockDiffText.length > 0
+    readonly property bool showingLiveDiff: hasLiveDiff && (diffSourceTab === 0 || !hasStockDiff)
+    readonly property string activeDiffText: showingLiveDiff ? liveDiffText : stockDiffText
+    readonly property int activeDiffAdded: showingLiveDiff
+                                           ? Number(detail.liveDiffAddedLines || 0)
+                                           : Number(detail.diffAddedLines || 0)
+    readonly property int activeDiffRemoved: showingLiveDiff
+                                             ? Number(detail.liveDiffRemovedLines || 0)
+                                             : Number(detail.diffRemovedLines || 0)
+    readonly property int activeDiffLineCount: activeDiffText.length > 0 ? activeDiffText.split("\n").length : 0
+    readonly property string activeDiffHtml: ui.diffToRichHtml(activeDiffText, diffExpanded ? 0 : 60)
 
     readonly property var warningLines: {
         const out = []
@@ -155,17 +182,55 @@ Item {
         copiedTimer.restart()
     }
 
+    function copyDiff() {
+        const txt = activeDiffText.length > 0 ? activeDiffText : String(detail.configContent || "")
+        if (txt.length === 0)
+            return
+        backend.copyToClipboard(txt)
+        diffCopiedFlash = true
+        diffCopiedTimer.restart()
+    }
+
+    function commitNote() {
+        if (!hasSelection || isStack)
+            return
+        const cur = detail.userNote ? String(detail.userNote) : ""
+        if (noteField.text !== cur) {
+            backend.setItemNote(String(detail.id), noteField.text)
+            noteSavedFlash = true
+            noteSavedTimer.restart()
+        }
+    }
+
     Timer {
         id: copiedTimer
         interval: 1400
         onTriggered: root.copiedFlash = false
     }
 
+    Timer {
+        id: diffCopiedTimer
+        interval: 1400
+        onTriggered: root.diffCopiedFlash = false
+    }
+
+    Timer {
+        id: noteSavedTimer
+        interval: 1400
+        onTriggered: root.noteSavedFlash = false
+    }
+
     Connections {
         target: backend
         function onSelectionChanged() {
             root.diffExpanded = false
+            root.diffSourceTab = 0
             root.commandTab = root.primaryIsDestructive ? 1 : 0
+            const noteVal = (backend.selectedDetail && backend.selectedDetail.userNote)
+                            ? String(backend.selectedDetail.userNote)
+                            : ""
+            if (noteField.text !== noteVal)
+                noteField.text = noteVal
             if (detailScroll.ScrollBar.vertical)
                 detailScroll.ScrollBar.vertical.position = 0
         }
@@ -369,9 +434,34 @@ Item {
                     wrapMode: Text.Wrap
                 }
 
+                // Plain-language 1-line human summary takeaway
+                Rectangle {
+                    objectName: "plainSummaryStrip"
+                    Layout.fillWidth: true
+                    visible: root.plainSummaryText.length > 0
+                    implicitHeight: plainSumLbl.implicitHeight + 10
+                    radius: ui.pillRadius
+                    color: ui.alpha(theme.accent, theme.light ? 0.09 : 0.11)
+                    border.width: 1
+                    border.color: ui.alpha(theme.accent, 0.28)
+
+                    Label {
+                        id: plainSumLbl
+                        anchors.fill: parent
+                        anchors.leftMargin: 10
+                        anchors.rightMargin: 10
+                        verticalAlignment: Text.AlignVCenter
+                        wrapMode: Text.Wrap
+                        font.pixelSize: ui.fontCaption
+                        font.weight: Font.Medium
+                        color: theme.foreground
+                        text: root.plainSummaryText
+                    }
+                }
+
                 Label {
                     Layout.fillWidth: true
-                    visible: text.length > 0
+                    visible: text.length > 0 && text !== root.plainSummaryText
                     text: String(root.detail.liveDetail || "")
                     font.pixelSize: ui.fontCaption
                     color: theme.accent
@@ -445,6 +535,46 @@ Item {
                     visible: Boolean(root.detail.paths && root.detail.paths.length > 0)
                     text: qsTr("Reveal Path")
                     onClicked: backend.revealPath(String(root.detail.paths[0].path))
+                }
+            }
+
+            // 3b. Compact Plain-Language Safety & Reversibility Strip
+            Rectangle {
+                id: safetyStrip
+                objectName: "detailSafetySummary"
+                Layout.fillWidth: true
+                visible: root.safetyImpactText.length > 0 || root.safetyReversibilityText.length > 0
+                implicitHeight: safetyCol.implicitHeight + 16
+                radius: theme.radius
+                color: ui.cardColor
+                border.width: 1
+                border.color: Boolean(root.safetyObj.blocked)
+                              ? ui.alpha(ui.redColor, 0.5)
+                              : ui.borderColor
+
+                ColumnLayout {
+                    id: safetyCol
+                    anchors.fill: parent
+                    anchors.margins: 8
+                    spacing: 4
+
+                    Label {
+                        Layout.fillWidth: true
+                        visible: root.safetyImpactText.length > 0
+                        wrapMode: Text.Wrap
+                        font.pixelSize: ui.fontCaption
+                        color: theme.foreground
+                        text: qsTr("Impact: %1").arg(root.safetyImpactText)
+                    }
+
+                    Label {
+                        Layout.fillWidth: true
+                        visible: root.safetyReversibilityText.length > 0
+                        wrapMode: Text.Wrap
+                        font.pixelSize: ui.fontCaption
+                        color: Boolean(root.safetyObj.willCreateBackup) ? ui.greenColor : ui.secondaryText
+                        text: qsTr("Undo: %1").arg(root.safetyReversibilityText)
+                    }
                 }
             }
 
@@ -729,6 +859,41 @@ Item {
                             }
                         }
                     }
+
+                    // Last Omakit action ledger line (when recorded in history.jsonl)
+                    Rectangle {
+                        visible: root.lastAppliedAt.length > 0
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: 1
+                        color: ui.borderColor
+                    }
+
+                    RowLayout {
+                        visible: root.lastAppliedAt.length > 0
+                        Layout.fillWidth: true
+                        Layout.leftMargin: 12
+                        Layout.rightMargin: 12
+                        Layout.topMargin: 7
+                        Layout.bottomMargin: 7
+                        spacing: 8
+
+                        Label {
+                            Layout.fillWidth: true
+                            elide: Text.ElideRight
+                            font.pixelSize: ui.fontCaption
+                            color: ui.secondaryText
+                            text: qsTr("Last Omakit action: %1 · %2")
+                                  .arg(ui.actionLabel(root.lastAppliedAction))
+                                  .arg(ui.formatRelativeTime(root.lastAppliedAt))
+                        }
+
+                        OmakitButton {
+                            visible: root.lastBackupId.length > 0
+                            compact: true
+                            text: qsTr("Preview Backup")
+                            onClicked: root.requestPreviewBackup(root.lastBackupId)
+                        }
+                    }
                 }
             }
 
@@ -993,10 +1158,12 @@ Item {
                 }
             }
 
-            // 7. Unified Diff or Config Content Preview Card
+            // 7. 3-Way Selectable Unified Diff or Config Content Preview Card
             Rectangle {
+                id: diffCard
+                objectName: "detailDiffCard"
                 Layout.fillWidth: true
-                visible: root.diffLinesAll.length > 0 || Boolean(root.detail.configContent && String(root.detail.configContent).length > 0)
+                visible: root.hasLiveDiff || root.hasStockDiff || Boolean(root.detail.configContent && String(root.detail.configContent).length > 0)
                 implicitHeight: diffCardCol.implicitHeight
                 radius: theme.radius
                 color: ui.recessedColor
@@ -1009,54 +1176,179 @@ Item {
                     anchors.right: parent.right
                     spacing: 0
 
-                    RowLayout {
+                    Flow {
+                        id: diffHeaderFlow
                         Layout.fillWidth: true
                         Layout.margins: 10
                         spacing: 8
 
-                        ColumnLayout {
-                            Layout.fillWidth: true
-                            spacing: 2
+                        RowLayout {
+                            id: diffHeaderLeft
+                            spacing: 8
 
-                            Label {
-                                Layout.fillWidth: true
-                                elide: Text.ElideRight
-                                text: root.diffLinesAll.length > 0
-                                      ? qsTr("Diff vs Stock")
-                                      : qsTr("Config Content")
-                                font.pixelSize: ui.fontMicro
-                                font.weight: Font.DemiBold
-                                font.capitalization: Font.AllUppercase
-                                font.letterSpacing: 0.8
-                                color: ui.secondaryText
+                            ColumnLayout {
+                                spacing: 2
+
+                                RowLayout {
+                                    spacing: 6
+
+                                    Label {
+                                        text: {
+                                            if (root.showingLiveDiff)
+                                                return qsTr("This Box vs Manifest")
+                                            if (root.hasStockDiff)
+                                                return backend.importedMode ? qsTr("Manifest vs Stock") : qsTr("Diff vs Stock")
+                                            return qsTr("Config Content")
+                                        }
+                                        font.pixelSize: ui.fontMicro
+                                        font.weight: Font.DemiBold
+                                        font.capitalization: Font.AllUppercase
+                                        font.letterSpacing: 0.8
+                                        color: ui.secondaryText
+                                    }
+
+                                    // +N / -M line-delta pills
+                                    Rectangle {
+                                        visible: root.activeDiffText.length > 0 && root.activeDiffAdded > 0
+                                        implicitWidth: addCntLbl.implicitWidth + 8
+                                        implicitHeight: 16
+                                        radius: ui.pillRadius
+                                        color: ui.alpha(ui.greenColor, ui.pillAlpha)
+
+                                        Label {
+                                            id: addCntLbl
+                                            anchors.centerIn: parent
+                                            font.family: ui.monoFont
+                                            font.pixelSize: ui.fontMicro
+                                            font.weight: Font.DemiBold
+                                            color: ui.greenColor
+                                            text: "+%1".arg(ui.formatNumber(root.activeDiffAdded))
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        visible: root.activeDiffText.length > 0 && root.activeDiffRemoved > 0
+                                        implicitWidth: delCntLbl.implicitWidth + 8
+                                        implicitHeight: 16
+                                        radius: ui.pillRadius
+                                        color: ui.alpha(ui.redColor, ui.pillAlpha)
+
+                                        Label {
+                                            id: delCntLbl
+                                            anchors.centerIn: parent
+                                            font.family: ui.monoFont
+                                            font.pixelSize: ui.fontMicro
+                                            font.weight: Font.DemiBold
+                                            color: ui.redColor
+                                            text: "-%1".arg(ui.formatNumber(root.activeDiffRemoved))
+                                        }
+                                    }
+                                }
+
+                                Label {
+                                    visible: !root.showingLiveDiff && Boolean(root.detail.diffStockPath && String(root.detail.diffStockPath).length > 0)
+                                    Layout.maximumWidth: Math.max(180, diffHeaderFlow.width - 20)
+                                    elide: Text.ElideMiddle
+                                    font.family: ui.monoFont
+                                    font.pixelSize: ui.fontMicro
+                                    color: ui.tertiaryText
+                                    LayoutMirroring.enabled: false
+                                    text: String(root.detail.diffStockPath || "")
+                                }
                             }
 
-                            Label {
-                                Layout.fillWidth: true
-                                visible: Boolean(root.detail.diffStockPath && String(root.detail.diffStockPath).length > 0)
-                                elide: Text.ElideMiddle
-                                font.family: ui.monoFont
-                                font.pixelSize: ui.fontMicro
-                                color: ui.tertiaryText
-                                LayoutMirroring.enabled: false
-                                text: String(root.detail.diffStockPath || "")
+                            // 3-Way Diff Source Toggle when both live and stock diffs exist
+                            Rectangle {
+                                visible: root.hasLiveDiff && root.hasStockDiff
+                                implicitWidth: diffSwitchRow.implicitWidth + 4
+                                implicitHeight: 24
+                                radius: ui.pillRadius
+                                color: ui.surfaceColor
+                                border.width: 1
+                                border.color: ui.borderColor
+
+                                RowLayout {
+                                    id: diffSwitchRow
+                                    anchors.centerIn: parent
+                                    spacing: 2
+
+                                    Rectangle {
+                                        implicitWidth: liveDiffTabLbl.implicitWidth + 10
+                                        implicitHeight: 20
+                                        radius: ui.pillRadius
+                                        color: root.diffSourceTab === 0 ? theme.accent : "transparent"
+
+                                        Label {
+                                            id: liveDiffTabLbl
+                                            anchors.centerIn: parent
+                                            text: qsTr("vs Manifest")
+                                            font.pixelSize: ui.fontMicro
+                                            font.weight: root.diffSourceTab === 0 ? Font.DemiBold : Font.Normal
+                                            color: root.diffSourceTab === 0 ? theme.accentForeground : ui.secondaryText
+                                        }
+                                        MouseArea {
+                                            anchors.fill: parent
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: root.diffSourceTab = 0
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        implicitWidth: stockDiffTabLbl.implicitWidth + 10
+                                        implicitHeight: 20
+                                        radius: ui.pillRadius
+                                        color: root.diffSourceTab === 1 ? theme.accent : "transparent"
+
+                                        Label {
+                                            id: stockDiffTabLbl
+                                            anchors.centerIn: parent
+                                            text: qsTr("vs Stock")
+                                            font.pixelSize: ui.fontMicro
+                                            font.weight: root.diffSourceTab === 1 ? Font.DemiBold : Font.Normal
+                                            color: root.diffSourceTab === 1 ? theme.accentForeground : ui.secondaryText
+                                        }
+                                        MouseArea {
+                                            anchors.fill: parent
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: root.diffSourceTab = 1
+                                        }
+                                    }
+                                }
                             }
                         }
 
-                        OmakitButton {
-                            visible: root.diffLinesAll.length > 40
-                            compact: true
-                            text: root.diffExpanded
-                                  ? qsTr("Show Less")
-                                  : qsTr("Show All (%1 lines)").arg(ui.formatNumber(root.diffLinesAll.length))
-                            onClicked: root.diffExpanded = !root.diffExpanded
+                        Item {
+                            readonly property real rem: diffHeaderFlow.width - diffHeaderLeft.implicitWidth - diffHeaderRight.implicitWidth - 16
+                            visible: rem > 0
+                            width: Math.max(0, rem)
+                            height: 1
                         }
 
-                        OmakitButton {
-                            visible: Boolean(root.detail.paths && root.detail.paths.length > 0)
-                            compact: true
-                            text: qsTr("Open in Editor")
-                            onClicked: backend.openPathInEditor(String(root.detail.paths[0].path))
+                        RowLayout {
+                            id: diffHeaderRight
+                            spacing: 6
+
+                            OmakitButton {
+                                visible: root.activeDiffLineCount > 60
+                                compact: true
+                                text: root.diffExpanded
+                                      ? qsTr("Show Less")
+                                      : qsTr("Show All (%1 lines)").arg(ui.formatNumber(root.activeDiffLineCount))
+                                onClicked: root.diffExpanded = !root.diffExpanded
+                            }
+
+                            OmakitButton {
+                                compact: true
+                                text: root.diffCopiedFlash ? qsTr("Copied") : qsTr("Copy Diff")
+                                onClicked: root.copyDiff()
+                            }
+
+                            OmakitButton {
+                                visible: Boolean(root.detail.paths && root.detail.paths.length > 0)
+                                compact: true
+                                text: qsTr("Open in Editor")
+                                onClicked: backend.openPathInEditor(String(root.detail.paths[0].path))
+                            }
                         }
                     }
 
@@ -1066,60 +1358,42 @@ Item {
                         color: ui.borderColor
                     }
 
-                    // Unified diff lines (LTR monospace)
-                    ColumnLayout {
-                        visible: root.diffLinesAll.length > 0
+                    // Selectable syntax-colored unified diff (RichText LTR monospace)
+                    TextEdit {
+                        id: diffTextView
+                        visible: root.activeDiffText.length > 0
                         Layout.fillWidth: true
                         Layout.margins: 10
-                        spacing: 1
-                        LayoutMirroring.enabled: false
-                        LayoutMirroring.childrenInherit: true
-
-                        Repeater {
-                            model: root.diffLinesShown
-                            delegate: Rectangle {
-                                required property var modelData
-                                readonly property string line: String(modelData)
-                                readonly property bool isAdd: line.startsWith("+") && !line.startsWith("+++")
-                                readonly property bool isDel: line.startsWith("-") && !line.startsWith("---")
-                                readonly property bool isHunk: line.startsWith("@@")
-                                Layout.fillWidth: true
-                                implicitHeight: diffLineLbl.implicitHeight + 2
-                                color: isAdd
-                                       ? ui.alpha(ui.greenColor, 0.12)
-                                       : (isDel ? ui.alpha(ui.redColor, 0.12) : "transparent")
-
-                                Label {
-                                    id: diffLineLbl
-                                    anchors.left: parent.left
-                                    anchors.right: parent.right
-                                    anchors.leftMargin: 4
-                                    anchors.rightMargin: 4
-                                    wrapMode: Text.WrapAnywhere
-                                    font.family: ui.monoFont
-                                    font.pixelSize: ui.fontMono
-                                    color: parent.isAdd
-                                           ? ui.greenColor
-                                           : (parent.isDel
-                                              ? ui.redColor
-                                              : (parent.isHunk ? ui.cyanColor : theme.foreground))
-                                    text: parent.line
-                                }
-                            }
-                        }
-                    }
-
-                    // Raw config content excerpt when no unified diff is present
-                    Label {
-                        visible: root.diffLinesAll.length === 0 && Boolean(root.detail.configContent)
-                        Layout.fillWidth: true
-                        Layout.margins: 12
-                        LayoutMirroring.enabled: false
-                        LayoutMirroring.childrenInherit: true
-                        wrapMode: Text.WrapAnywhere
+                        readOnly: true
+                        selectByMouse: true
+                        textFormat: TextEdit.RichText
+                        wrapMode: TextEdit.WrapAnywhere
                         font.family: ui.monoFont
                         font.pixelSize: ui.fontMono
                         color: theme.foreground
+                        selectionColor: ui.selectionColor
+                        selectedTextColor: theme.foreground
+                        LayoutMirroring.enabled: false
+                        horizontalAlignment: TextEdit.AlignLeft
+                        text: root.activeDiffHtml
+                    }
+
+                    // Selectable raw config content excerpt when no unified diff is present
+                    TextEdit {
+                        visible: root.activeDiffText.length === 0 && Boolean(root.detail.configContent)
+                        Layout.fillWidth: true
+                        Layout.margins: 12
+                        readOnly: true
+                        selectByMouse: true
+                        textFormat: TextEdit.PlainText
+                        wrapMode: TextEdit.WrapAnywhere
+                        font.family: ui.monoFont
+                        font.pixelSize: ui.fontMono
+                        color: theme.foreground
+                        selectionColor: ui.selectionColor
+                        selectedTextColor: theme.foreground
+                        LayoutMirroring.enabled: false
+                        horizontalAlignment: TextEdit.AlignLeft
                         text: String(root.detail.configContent || "")
                     }
                 }
@@ -1331,6 +1605,15 @@ Item {
 
                     OmakitButton {
                         compact: true
+                        text: qsTr("Preview Diff")
+                        onClicked: {
+                            if (root.itemBackups.length > 0)
+                                root.requestPreviewBackup(String(root.itemBackups[0].backupId))
+                        }
+                    }
+
+                    OmakitButton {
+                        compact: true
                         text: qsTr("Restore Latest")
                         onClicked: {
                             if (root.itemBackups.length > 0)
@@ -1342,6 +1625,186 @@ Item {
                         compact: true
                         text: qsTr("All Backups")
                         onClicked: root.requestOpenBackups()
+                    }
+                }
+            }
+
+            // 10a. Notes & Curation Card (Items only: personal note, portability override, ignore/mute)
+            Rectangle {
+                id: curationCard
+                objectName: "curationCard"
+                Layout.fillWidth: true
+                visible: !root.isStack
+                implicitHeight: curationCol.implicitHeight
+                radius: theme.radius
+                color: ui.cardColor
+                border.width: 1
+                border.color: ui.borderColor
+
+                ColumnLayout {
+                    id: curationCol
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    spacing: 0
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Layout.leftMargin: 12
+                        Layout.rightMargin: 12
+                        Layout.topMargin: 8
+                        Layout.bottomMargin: 8
+                        spacing: 8
+
+                        Label {
+                            Layout.fillWidth: true
+                            text: qsTr("Notes & Curation")
+                            font.pixelSize: ui.fontMicro
+                            font.weight: Font.DemiBold
+                            font.capitalization: Font.AllUppercase
+                            font.letterSpacing: 0.8
+                            color: ui.secondaryText
+                        }
+
+                        Label {
+                            visible: root.noteSavedFlash
+                            text: qsTr("Saved")
+                            font.pixelSize: ui.fontMicro
+                            font.weight: Font.DemiBold
+                            color: ui.greenColor
+                        }
+                    }
+
+                    Rectangle {
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: 1
+                        color: ui.borderColor
+                    }
+
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        Layout.margins: 12
+                        spacing: 10
+
+                        TextField {
+                            id: noteField
+                            objectName: "itemNoteField"
+                            Layout.fillWidth: true
+                            implicitHeight: 32
+                            topInset: 0
+                            bottomInset: 0
+                            leftInset: 0
+                            rightInset: 0
+                            topPadding: 5
+                            bottomPadding: 5
+                            leftPadding: 10
+                            rightPadding: 10
+                            verticalAlignment: TextInput.AlignVCenter
+                            placeholderText: text.length > 0 ? "" : qsTr("Add a personal note (why I changed this)…")
+                            font.family: ui.uiFont
+                            font.pixelSize: ui.fontCaption
+                            color: theme.foreground
+                            placeholderTextColor: ui.tertiaryText
+                            Material.roundedScale: theme.radius
+                            selectByMouse: true
+                            text: root.detail.userNote ? String(root.detail.userNote) : ""
+                            background: Rectangle {
+                                radius: ui.pillRadius
+                                color: ui.recessedColor
+                                border.width: 1
+                                border.color: noteField.activeFocus ? theme.accent : ui.controlBorder
+                            }
+                            onEditingFinished: root.commitNote()
+                            Keys.onReturnPressed: {
+                                root.commitNote()
+                                root.noteEditingDone()
+                            }
+                            Keys.onEnterPressed: {
+                                root.commitNote()
+                                root.noteEditingDone()
+                            }
+                            Keys.onEscapePressed: {
+                                noteField.text = root.detail.userNote ? String(root.detail.userNote) : ""
+                                root.noteEditingDone()
+                            }
+                        }
+
+                        Flow {
+                            Layout.fillWidth: true
+                            spacing: 8
+
+                            RowLayout {
+                                spacing: 6
+
+                                Label {
+                                    text: qsTr("Portability")
+                                    font.pixelSize: ui.fontCaption
+                                    color: ui.secondaryText
+                                }
+
+                                Rectangle {
+                                    implicitWidth: portOverrideRow.implicitWidth + 4
+                                    implicitHeight: 24
+                                    radius: ui.pillRadius
+                                    color: ui.recessedColor
+                                    border.width: 1
+                                    border.color: ui.borderColor
+
+                                    RowLayout {
+                                        id: portOverrideRow
+                                        anchors.centerIn: parent
+                                        spacing: 2
+
+                                        Repeater {
+                                            model: [
+                                                { id: "", label: qsTr("Auto") },
+                                                { id: "portable", label: qsTr("Portable") },
+                                                { id: "personal", label: qsTr("Personal") },
+                                                { id: "machine-specific", label: qsTr("Machine") }
+                                            ]
+
+                                            delegate: Rectangle {
+                                                required property var modelData
+                                                readonly property string curOv: root.detail.portabilityOverride
+                                                                                ? String(root.detail.portabilityOverride)
+                                                                                : ""
+                                                readonly property bool active: curOv === modelData.id
+                                                implicitWidth: poLbl.implicitWidth + 10
+                                                implicitHeight: 20
+                                                radius: ui.pillRadius
+                                                color: active ? theme.accent : "transparent"
+
+                                                Label {
+                                                    id: poLbl
+                                                    anchors.centerIn: parent
+                                                    text: modelData.label
+                                                    font.pixelSize: ui.fontMicro
+                                                    font.weight: active ? Font.DemiBold : Font.Normal
+                                                    color: active ? theme.accentForeground : ui.secondaryText
+                                                }
+
+                                                MouseArea {
+                                                    anchors.fill: parent
+                                                    cursorShape: Qt.PointingHandCursor
+                                                    onClicked: backend.setItemPortabilityOverride(String(root.detail.id), modelData.id)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            OmakitButton {
+                                objectName: "toggleIgnoreBtn"
+                                compact: true
+                                implicitHeight: 24
+                                highlighted: Boolean(root.detail.ignored)
+                                text: Boolean(root.detail.ignored) ? qsTr("Unmute Item") : qsTr("Mute / Ignore")
+                                onClicked: backend.setItemIgnored(String(root.detail.id), !Boolean(root.detail.ignored))
+                                ToolTip.visible: hovered
+                                ToolTip.delay: 450
+                                ToolTip.text: qsTr("Hide intentional local deviations from default views")
+                            }
+                        }
                     }
                 }
             }

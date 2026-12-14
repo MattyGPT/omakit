@@ -156,6 +156,49 @@ private slots:
         QCOMPARE(readFile(scriptPath), QByteArray("#!/bin/bash\necho custom\n"));
     }
 
+    void backupPreviewRestoreDiffAndPruning() {
+        QTemporaryDir tmp;
+        const auto paths = makeTestPaths(tmp);
+        omakit::BackupManager mgr(paths);
+
+        const QString cfgPath = paths.homeDir + "/.config/hypr/custom.conf";
+        QVERIFY(writeFile(cfgPath, "alpha=1\nbeta=2\nTOKEN=oldsecret999\n"));
+        const auto b1 = mgr.createBackup("config:hypr/custom.conf", "Custom Hypr", {cfgPath});
+        QVERIFY2(b1.ok, qPrintable(b1.error));
+        QVERIFY(b1.record.sizeBytes > 0);
+
+        const auto pIdent = mgr.previewRestoreDiff(b1.record.backupId);
+        QVERIFY(pIdent.ok);
+        QCOMPARE(pIdent.entries.size(), 1);
+        QCOMPARE(pIdent.entries.at(0).status, QString("identical"));
+
+        QVERIFY(writeFile(cfgPath, "alpha=1\nbeta=99\nTOKEN=newsecret888\n"));
+        const auto pMod = mgr.previewRestoreDiff(b1.record.backupId);
+        QVERIFY(pMod.ok);
+        QCOMPARE(pMod.entries.at(0).status, QString("modified"));
+        QVERIFY(pMod.totalAdded >= 1 && pMod.totalRemoved >= 1);
+        QVERIFY(pMod.entries.at(0).unifiedDiff.contains("-beta=99"));
+        QVERIFY(pMod.entries.at(0).unifiedDiff.contains("+beta=2"));
+        QVERIFY(!pMod.entries.at(0).unifiedDiff.contains("oldsecret999"));
+        QVERIFY(!pMod.entries.at(0).unifiedDiff.contains("newsecret888"));
+
+        QTest::qWait(15);
+        const auto b2 = mgr.createBackup("config:hypr/custom.conf", "Snap 2", {cfgPath});
+        QTest::qWait(15);
+        const auto b3 = mgr.createBackup("config:hypr/custom.conf", "Snap 3", {cfgPath});
+        QVERIFY(b2.ok && b3.ok);
+        QCOMPARE(mgr.listBackups(0).size(), 3);
+        QVERIFY(mgr.totalBackupBytes() >= b1.record.sizeBytes + b2.record.sizeBytes + b3.record.sizeBytes);
+
+        QVERIFY(!mgr.deleteBackup("../etc"));
+
+        const auto pruned = mgr.pruneBackups(1, 0);
+        QCOMPARE(pruned.removedCount, 2);
+        QVERIFY(pruned.freedBytes > 0);
+        QCOMPARE(mgr.listBackups(0).size(), 1);
+        QCOMPARE(mgr.listBackups(0).first().backupId, b3.record.backupId);
+    }
+
     void backupGuardsProtectedPathsAndMissingTargets() {
         QTemporaryDir tmp;
         const auto paths = makeTestPaths(tmp);

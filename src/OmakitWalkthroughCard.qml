@@ -399,6 +399,29 @@ Item {
                                 wrapMode: Text.Wrap
                             }
 
+                            Rectangle {
+                                Layout.fillWidth: true
+                                visible: Boolean(root.cur.plainSummary && String(root.cur.plainSummary).length > 0)
+                                implicitHeight: wtPlainLbl.implicitHeight + 10
+                                radius: ui.pillRadius
+                                color: ui.alpha(theme.accent, theme.light ? 0.09 : 0.11)
+                                border.width: 1
+                                border.color: ui.alpha(theme.accent, 0.28)
+
+                                Label {
+                                    id: wtPlainLbl
+                                    anchors.fill: parent
+                                    anchors.leftMargin: 10
+                                    anchors.rightMargin: 10
+                                    verticalAlignment: Text.AlignVCenter
+                                    wrapMode: Text.Wrap
+                                    font.pixelSize: ui.fontCaption
+                                    font.weight: Font.Medium
+                                    color: theme.foreground
+                                    text: String(root.cur.plainSummary || "")
+                                }
+                            }
+
                             // Warnings callout
                             Rectangle {
                                 Layout.fillWidth: true
@@ -513,11 +536,15 @@ Item {
                                     }
                                 }
 
-                                // Diff snippet if config
+                                // Selectable colorized diff snippet if config (prefers 3-way live diff when present)
                                 Rectangle {
+                                    id: wtDiffBox
                                     Layout.fillWidth: true
-                                    visible: Boolean(root.cur.diffText && String(root.cur.diffText).length > 0)
-                                    implicitHeight: Math.min(200, wtDiffLbl.implicitHeight + 16)
+                                    readonly property string wtDiffRaw: (root.cur && root.cur.liveDiffText && String(root.cur.liveDiffText).length > 0)
+                                                                        ? String(root.cur.liveDiffText)
+                                                                        : ((root.cur && root.cur.diffText) ? String(root.cur.diffText) : "")
+                                    visible: wtDiffRaw.length > 0
+                                    implicitHeight: Math.min(220, wtDiffEdit.implicitHeight + 16)
                                     radius: ui.pillRadius
                                     color: ui.recessedColor
                                     border.width: 1
@@ -528,24 +555,29 @@ Item {
                                         anchors.margins: 8
                                         clip: true
                                         contentWidth: width
-                                        contentHeight: wtDiffLbl.implicitHeight
+                                        contentHeight: wtDiffEdit.implicitHeight
                                         boundsBehavior: Flickable.StopAtBounds
+                                        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
 
-                                        Label {
-                                            id: wtDiffLbl
+                                        TextEdit {
+                                            id: wtDiffEdit
                                             width: parent.width
+                                            readOnly: true
+                                            selectByMouse: true
+                                            textFormat: TextEdit.RichText
                                             LayoutMirroring.enabled: false
-                                    LayoutMirroring.childrenInherit: true
-                                            wrapMode: Text.WrapAnywhere
+                                            wrapMode: TextEdit.WrapAnywhere
                                             font.family: ui.monoFont
                                             font.pixelSize: ui.fontMono
                                             color: theme.foreground
-                                            text: String(root.cur.diffText || "")
+                                            selectionColor: ui.selectionColor
+                                            selectedTextColor: theme.foreground
+                                            text: ui.diffToRichHtml(wtDiffBox.wtDiffRaw, 60)
                                         }
                                     }
                                 }
 
-                                // Paths
+                                // Clickable path chips
                                 Flow {
                                     Layout.fillWidth: true
                                     visible: Boolean(root.cur.paths && root.cur.paths.length > 0)
@@ -554,23 +586,35 @@ Item {
                                     Repeater {
                                         model: (root.cur && root.cur.paths) ? root.cur.paths : []
                                         delegate: Rectangle {
+                                            id: wtPathChip
                                             required property var modelData
                                             implicitWidth: wtPathLbl.implicitWidth + 14
                                             implicitHeight: 24
                                             radius: ui.pillRadius
-                                            color: ui.recessedColor
+                                            color: wtPathHover.hovered ? ui.subtleFill : ui.recessedColor
                                             border.width: 1
                                             border.color: ui.borderColor
+
+                                            HoverHandler { id: wtPathHover }
 
                                             Label {
                                                 id: wtPathLbl
                                                 anchors.centerIn: parent
                                                 LayoutMirroring.enabled: false
-                                    LayoutMirroring.childrenInherit: true
                                                 font.family: ui.monoFont
                                                 font.pixelSize: ui.fontCaption
                                                 color: theme.foreground
-                                                text: String(modelData.path || "")
+                                                text: String(wtPathChip.modelData.path || "")
+                                            }
+
+                                            ToolTip.visible: wtPathHover.hovered
+                                            ToolTip.delay: 400
+                                            ToolTip.text: qsTr("Reveal Path")
+
+                                            MouseArea {
+                                                anchors.fill: parent
+                                                cursorShape: Qt.PointingHandCursor
+                                                onClicked: backend.revealPath(String(wtPathChip.modelData.path || ""))
                                             }
                                         }
                                     }

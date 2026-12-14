@@ -12,15 +12,34 @@ Rectangle {
     property bool preflightPending: false
     property var preflightData: ({})
     property bool logCopied: false
+    property int selectedJobIndex: -1
+    property string selectedJobLabel: ""
+    property string selectedJobLog: ""
+    property bool followLog: true
 
     readonly property bool hasAnyJobs: backend.queue.count > 0
+    readonly property int totalJobCount: backend.queue.count
+    readonly property int doneJobCount: backend.succeededCount + backend.failedCount
+    readonly property bool showProgressBar: totalJobCount > 0 && (backend.hasRunningJobs || doneJobCount > 0)
     readonly property bool showPostRun: !backend.hasRunningJobs
                                         && !backend.hasQueuedJobs
                                         && (backend.succeededCount > 0 || backend.failedCount > 0)
+    readonly property int chromeHeight: 38
+                                        + (showProgressBar ? 2 : 0)
+                                        + (pfBanner.visible ? pfBanner.implicitHeight : 0)
+                                        + (prBanner.visible ? prBanner.implicitHeight : 0)
+                                        + (expanded ? 1 : 0)
+    readonly property string displayedLogText: {
+        if (selectedJobIndex >= 0 && selectedJobIndex < backend.queue.count)
+            return selectedJobLog.length > 0 ? selectedJobLog : qsTr("No output recorded for this step yet.")
+        return backend.queue.combinedLog.length > 0
+               ? backend.queue.combinedLog
+               : qsTr("Command output will stream here while queued actions run.")
+    }
 
     color: ui.surfaceColor
     visible: hasAnyJobs || expanded
-    implicitHeight: visible ? drawerCol.implicitHeight : 0
+    implicitHeight: visible ? (expanded ? chromeHeight + backend.queueDrawerHeight : chromeHeight) : 0
 
     function requestExecuteQueue() {
         if (!backend.hasQueuedJobs || backend.hasRunningJobs)
@@ -51,6 +70,11 @@ Rectangle {
                 root.preflightPending = false
             if (!backend.hasQueuedJobs)
                 root.preflightPending = false
+            if (root.selectedJobIndex >= backend.queue.count) {
+                root.selectedJobIndex = -1
+                root.selectedJobLabel = ""
+                root.selectedJobLog = ""
+            }
         }
     }
 
@@ -70,13 +94,13 @@ Rectangle {
 
     ColumnLayout {
         id: drawerCol
-        anchors.left: parent.left
-        anchors.right: parent.right
+        anchors.fill: parent
         spacing: 0
 
         // --- Collapsed Summary Bar (38px) ---
         Item {
             Layout.fillWidth: true
+            Layout.preferredHeight: 38
             implicitHeight: 38
 
             MouseArea {
@@ -122,7 +146,10 @@ Rectangle {
                     color: theme.foreground
                     text: {
                         if (backend.hasRunningJobs)
-                            return qsTr("Running: %1").arg(backend.queue.activeJobLabel || qsTr("Executing queue…"))
+                            return qsTr("Running (%1 / %2): %3")
+                                   .arg(ui.formatNumber(Math.min(root.doneJobCount + 1, root.totalJobCount)))
+                                   .arg(ui.formatNumber(root.totalJobCount))
+                                   .arg(backend.queue.activeJobLabel || qsTr("Executing queue…"))
                         if (backend.hasQueuedJobs) {
                             let s = qsTr("Execution Queue · %Ln queued", "", backend.queuedCount)
                             if (backend.elevatedQueuedCount > 0)
@@ -169,12 +196,23 @@ Rectangle {
             }
         }
 
+        // --- Determinate Step Progress Strip (2px) ---
+        ProgressBar {
+            visible: root.showProgressBar
+            Layout.fillWidth: true
+            Layout.preferredHeight: 2
+            from: 0
+            to: Math.max(1, root.totalJobCount)
+            value: root.doneJobCount
+        }
+
         // --- Inline Pre-Flight Confirmation Guard ---
         Rectangle {
             id: pfBanner
             visible: root.expanded && root.preflightPending
             Layout.fillWidth: true
             readonly property bool pfBlocked: Boolean(root.preflightData && root.preflightData.blockedByStockBase)
+            readonly property var pfSafety: (root.preflightData && root.preflightData.safetySummary) ? root.preflightData.safetySummary : ({})
             readonly property var pfStockHits: (root.preflightData && root.preflightData.stockBaseHits) ? root.preflightData.stockBaseHits : []
             readonly property var pfCascades: (root.preflightData && root.preflightData.cascadeRemovals) ? root.preflightData.cascadeRemovals : []
             readonly property color pfColor: (pfBlocked || backend.hasDestructiveQueued) ? ui.redColor : ui.yellowColor
@@ -211,6 +249,24 @@ Rectangle {
                                 .arg(ui.formatNumber(root.preflightData.jobCount || backend.queuedCount))
                                 .arg(ui.formatNumber(root.preflightData.elevatedCount || backend.elevatedQueuedCount))
                                 .arg(String(root.preflightData.backupDir || backend.defaultBackupDir))
+                    }
+
+                    Label {
+                        Layout.fillWidth: true
+                        visible: Boolean(pfBanner.pfSafety.impactText && String(pfBanner.pfSafety.impactText).length > 0)
+                        wrapMode: Text.Wrap
+                        font.pixelSize: ui.fontCaption
+                        color: theme.foreground
+                        text: qsTr("Impact: %1").arg(String(pfBanner.pfSafety.impactText || ""))
+                    }
+
+                    Label {
+                        Layout.fillWidth: true
+                        visible: Boolean(pfBanner.pfSafety.reversibilityText && String(pfBanner.pfSafety.reversibilityText).length > 0)
+                        wrapMode: Text.Wrap
+                        font.pixelSize: ui.fontCaption
+                        color: Boolean(pfBanner.pfSafety.willCreateBackup) ? ui.greenColor : ui.secondaryText
+                        text: qsTr("Undo: %1").arg(String(pfBanner.pfSafety.reversibilityText || ""))
                     }
 
                     Label {
@@ -329,7 +385,7 @@ Rectangle {
         RowLayout {
             visible: root.expanded
             Layout.fillWidth: true
-            Layout.preferredHeight: 240
+            Layout.fillHeight: true
             spacing: 0
 
             // Left: Ordered Job Steps
@@ -358,17 +414,50 @@ Rectangle {
                         required property bool isDestructive
                         required property string terminalCommand
                         required property string errorText
+                        required property string log
+                        required property var durationMs
 
+                        readonly property bool isLogFiltered: root.selectedJobIndex === index
                         readonly property color stColor: status === "succeeded"
                                                          ? ui.greenColor
                                                          : (status === "failed"
                                                             ? ui.redColor
                                                             : (status === "running" ? theme.accent : ui.secondaryText))
 
+                        onLogChanged: {
+                            if (isLogFiltered)
+                                root.selectedJobLog = log
+                        }
+
                         width: ListView.view.width
                         height: 44
                         radius: ui.pillRadius
-                        color: status === "running" ? ui.selectionColor : "transparent"
+                        color: isLogFiltered
+                               ? ui.selectionColor
+                               : (status === "running"
+                                  ? ui.alpha(theme.accent, ui.pillAlpha)
+                                  : (jobHover.hovered ? ui.subtleFill : "transparent"))
+                        border.width: isLogFiltered ? 1 : 0
+                        border.color: isLogFiltered ? ui.alpha(theme.accent, 0.45) : "transparent"
+
+                        HoverHandler { id: jobHover }
+
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: {
+                                if (root.selectedJobIndex === jobRow.index) {
+                                    root.selectedJobIndex = -1
+                                    root.selectedJobLabel = ""
+                                    root.selectedJobLog = ""
+                                } else {
+                                    root.selectedJobIndex = jobRow.index
+                                    root.selectedJobLabel = jobRow.label
+                                    root.selectedJobLog = jobRow.log
+                                    root.followLog = true
+                                }
+                            }
+                        }
 
                         RowLayout {
                             anchors.fill: parent
@@ -400,16 +489,29 @@ Rectangle {
                                     elide: Text.ElideRight
                                     text: label
                                     font.pixelSize: ui.fontCaption
-                                    font.weight: status === "running" ? Font.DemiBold : Font.Normal
+                                    font.weight: (status === "running" || jobRow.isLogFiltered) ? Font.DemiBold : Font.Normal
                                     color: theme.foreground
                                 }
 
-                                Label {
+                                RowLayout {
                                     Layout.fillWidth: true
-                                    elide: Text.ElideRight
-                                    font.pixelSize: Math.max(9, ui.fontCaption - 1)
-                                    color: errorText.length > 0 ? ui.redColor : ui.secondaryText
-                                    text: errorText.length > 0 ? errorText : ui.actionLabel(action)
+                                    spacing: 6
+
+                                    Label {
+                                        Layout.fillWidth: true
+                                        elide: Text.ElideRight
+                                        font.pixelSize: Math.max(9, ui.fontCaption - 1)
+                                        color: errorText.length > 0 ? ui.redColor : ui.secondaryText
+                                        text: errorText.length > 0 ? errorText : ui.actionLabel(action)
+                                    }
+
+                                    Label {
+                                        visible: Number(jobRow.durationMs || 0) > 0
+                                        font.family: ui.monoFont
+                                        font.pixelSize: ui.fontMicro
+                                        color: ui.tertiaryText
+                                        text: ui.formatDurationMs(jobRow.durationMs)
+                                    }
                                 }
                             }
 
@@ -491,7 +593,7 @@ Rectangle {
                 color: ui.borderColor
             }
 
-            // Right: Live Streaming Monospace Log (always LTR)
+            // Right: Live Streaming Monospace Log (always LTR, smart atYEnd auto-scroll)
             Rectangle {
                 Layout.fillWidth: true
                 Layout.preferredWidth: 500
@@ -508,10 +610,14 @@ Rectangle {
                         Layout.rightMargin: 10
                         Layout.topMargin: 6
                         Layout.bottomMargin: 6
+                        spacing: 6
 
                         Label {
                             Layout.fillWidth: true
-                            text: qsTr("Live Output")
+                            elide: Text.ElideRight
+                            text: root.selectedJobIndex >= 0
+                                  ? qsTr("Step Output: %1").arg(root.selectedJobLabel)
+                                  : qsTr("Live Output")
                             font.pixelSize: ui.fontMicro
                             font.weight: Font.DemiBold
                             font.capitalization: Font.AllUppercase
@@ -520,12 +626,36 @@ Rectangle {
                         }
 
                         OmakitButton {
-                            visible: backend.queue.combinedLog.length > 0
+                            visible: root.selectedJobIndex >= 0
+                            compact: true
+                            implicitHeight: 24
+                            text: qsTr("All Logs")
+                            onClicked: {
+                                root.selectedJobIndex = -1
+                                root.selectedJobLabel = ""
+                                root.selectedJobLog = ""
+                            }
+                        }
+
+                        OmakitButton {
+                            visible: !root.followLog && logFlick.contentHeight > logFlick.height
+                            compact: true
+                            implicitHeight: 24
+                            text: qsTr("Latest ↓")
+                            onClicked: {
+                                root.followLog = true
+                                logFlick.contentY = Math.max(0, logFlick.contentHeight - logFlick.height)
+                            }
+                        }
+
+                        OmakitButton {
+                            visible: backend.queue.combinedLog.length > 0 || root.selectedJobLog.length > 0
                             compact: true
                             implicitHeight: 24
                             text: root.logCopied ? qsTr("Copied") : qsTr("Copy Log")
                             onClicked: {
-                                backend.copyToClipboard(backend.queue.combinedLog)
+                                const txt = root.selectedJobIndex >= 0 ? root.selectedJobLog : backend.queue.combinedLog
+                                backend.copyToClipboard(txt)
                                 root.logCopied = true
                                 logCopyTimer.restart()
                             }
@@ -548,6 +678,17 @@ Rectangle {
                         boundsBehavior: Flickable.StopAtBounds
                         ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
 
+                        onContentYChanged: {
+                            if (dragging || flicking) {
+                                root.followLog = (contentHeight <= height)
+                                                 || (contentY + height >= contentHeight - 24)
+                            }
+                        }
+                        onMovementEnded: {
+                            root.followLog = (contentHeight <= height)
+                                             || (contentY + height >= contentHeight - 24)
+                        }
+
                         TextEdit {
                             id: logEdit
                             x: 10
@@ -559,14 +700,14 @@ Rectangle {
                             font.family: ui.monoFont
                             font.pixelSize: ui.fontMono
                             color: theme.foreground
+                            selectionColor: ui.selectionColor
+                            selectedTextColor: theme.foreground
                             LayoutMirroring.enabled: false
                             LayoutMirroring.childrenInherit: true
                             horizontalAlignment: TextEdit.AlignLeft
-                            text: backend.queue.combinedLog.length > 0
-                                  ? backend.queue.combinedLog
-                                  : qsTr("Command output will stream here while queued actions run.")
+                            text: root.displayedLogText
                             onTextChanged: {
-                                if (logFlick.contentHeight > logFlick.height)
+                                if (root.followLog && logFlick.contentHeight > logFlick.height)
                                     logFlick.contentY = logFlick.contentHeight - logFlick.height
                             }
                         }

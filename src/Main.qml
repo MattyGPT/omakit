@@ -5,8 +5,8 @@ import QtQuick.Layouts
 
 ApplicationWindow {
     id: win
-    width: 1120
-    height: 720
+    width: backend.windowWidth
+    height: backend.windowHeight
     minimumWidth: 760
     minimumHeight: 500
     visible: true
@@ -28,7 +28,11 @@ ApplicationWindow {
     property bool forceQuit: false
 
     // Single-key shortcuts are disabled whenever a text field, dropdown, or modal owns input.
-    readonly property bool typing: filterBar.searchFocused || filterBar.popupOpen || overviewPopup.opened || dialogs.anyOpen
+    readonly property bool typing: filterBar.searchFocused
+                                   || detailPane.noteFocused
+                                   || filterBar.popupOpen
+                                   || overviewPopup.opened
+                                   || dialogs.anyOpen
 
     // Keep root content hidden briefly until Hyprland finishes initial window sizing
     // (prevents first-frame layout jumps while staying instant offscreen).
@@ -39,8 +43,38 @@ ApplicationWindow {
         repeat: false
         onTriggered: win.contentReady = true
     }
-    onWidthChanged: if (!contentReady) settleTimer.restart()
-    onHeightChanged: if (!contentReady) settleTimer.restart()
+
+    // Debounced layout geometry persistence so drags write preferences.ini once.
+    Timer {
+        id: layoutSaveTimer
+        interval: 260
+        repeat: false
+        onTriggered: {
+            if (!win.contentReady)
+                return
+            if (win.width >= 760)
+                backend.windowWidth = Math.round(win.width)
+            if (win.height >= 500)
+                backend.windowHeight = Math.round(win.height)
+            if (leftPane.width >= 260)
+                backend.sidebarWidth = Math.round(leftPane.width)
+            if (queueDrawer.expanded && queueDrawer.height > queueDrawer.chromeHeight + 100)
+                backend.queueDrawerHeight = Math.round(queueDrawer.height - queueDrawer.chromeHeight)
+        }
+    }
+
+    onWidthChanged: {
+        if (!contentReady)
+            settleTimer.restart()
+        else
+            layoutSaveTimer.restart()
+    }
+    onHeightChanged: {
+        if (!contentReady)
+            settleTimer.restart()
+        else
+            layoutSaveTimer.restart()
+    }
 
     onClosing: function(close) {
         if (!win.forceQuit && (backend.hasRunningJobs || backend.hasQueuedJobs)) {
@@ -136,6 +170,91 @@ ApplicationWindow {
         function formatNumber(n) {
             void themeUi.lang
             return Number(n).toLocaleString(Qt.locale(), "f", 0)
+        }
+
+        function formatBytes(bytes) {
+            void themeUi.lang
+            const b = Number(bytes || 0)
+            if (b < 1024)
+                return qsTr("%1 B").arg(formatNumber(b))
+            if (b < 1024 * 1024)
+                return qsTr("%1 KB").arg((b / 1024).toLocaleString(Qt.locale(), "f", 1))
+            if (b < 1024 * 1024 * 1024)
+                return qsTr("%1 MB").arg((b / (1024 * 1024)).toLocaleString(Qt.locale(), "f", 1))
+            return qsTr("%1 GB").arg((b / (1024 * 1024 * 1024)).toLocaleString(Qt.locale(), "f", 2))
+        }
+
+        function formatDurationMs(ms) {
+            void themeUi.lang
+            const v = Number(ms || 0)
+            if (v <= 0)
+                return ""
+            if (v < 1000)
+                return qsTr("<1s")
+            if (v < 10000)
+                return qsTr("%1s").arg((v / 1000).toLocaleString(Qt.locale(), "f", 1))
+            const secs = Math.round(v / 1000)
+            if (secs < 60)
+                return qsTr("%1s").arg(formatNumber(secs))
+            const mins = Math.floor(secs / 60)
+            const rem = secs % 60
+            return qsTr("%1m %2s").arg(formatNumber(mins)).arg(formatNumber(rem))
+        }
+
+        function colorToHex(c) {
+            const ch = function(v) {
+                const n = Math.max(0, Math.min(255, Math.round(v * 255)))
+                return (n < 16 ? "0" : "") + n.toString(16)
+            }
+            return "#" + ch(c.r) + ch(c.g) + ch(c.b)
+        }
+
+        function blendHex(base, tint, ratio) {
+            const r = base.r * (1 - ratio) + tint.r * ratio
+            const g = base.g * (1 - ratio) + tint.g * ratio
+            const b = base.b * (1 - ratio) + tint.b * ratio
+            return colorToHex(Qt.rgba(r, g, b, 1))
+        }
+
+        function escapeHtml(s) {
+            return String(s)
+                   .replace(/&/g, "&amp;")
+                   .replace(/</g, "&lt;")
+                   .replace(/>/g, "&gt;")
+                   .replace(/"/g, "&quot;")
+        }
+
+        function diffToRichHtml(diffText, maxLines) {
+            if (!diffText)
+                return ""
+            const rawLines = String(diffText).split("\n")
+            const limit = (maxLines && maxLines > 0 && rawLines.length > maxLines) ? maxLines : rawLines.length
+            const base = theme.background
+            const addBg = blendHex(base, themeUi.rawGreenColor, theme.light ? 0.14 : 0.16)
+            const delBg = blendHex(base, themeUi.rawRedColor, theme.light ? 0.14 : 0.16)
+            const addFg = colorToHex(themeUi.greenColor)
+            const delFg = colorToHex(themeUi.redColor)
+            const hunkFg = colorToHex(themeUi.cyanColor)
+            const hdrFg = colorToHex(themeUi.secondaryText)
+            const normFg = colorToHex(theme.foreground)
+
+            const parts = []
+            for (let i = 0; i < limit; ++i) {
+                const line = rawLines[i]
+                const safe = line.length === 0 ? "&nbsp;" : escapeHtml(line)
+                if (line.startsWith("+") && !line.startsWith("+++")) {
+                    parts.push("<div style=\"white-space:pre-wrap;background-color:" + addBg + ";color:" + addFg + ";padding:0 4px;\">" + safe + "</div>")
+                } else if (line.startsWith("-") && !line.startsWith("---")) {
+                    parts.push("<div style=\"white-space:pre-wrap;background-color:" + delBg + ";color:" + delFg + ";padding:0 4px;\">" + safe + "</div>")
+                } else if (line.startsWith("@@")) {
+                    parts.push("<div style=\"white-space:pre-wrap;color:" + hunkFg + ";font-weight:600;padding:1px 4px;\">" + safe + "</div>")
+                } else if (line.startsWith("---") || line.startsWith("+++")) {
+                    parts.push("<div style=\"white-space:pre-wrap;color:" + hdrFg + ";font-weight:600;padding:0 4px;\">" + safe + "</div>")
+                } else {
+                    parts.push("<div style=\"white-space:pre-wrap;color:" + normFg + ";padding:0 4px;\">" + safe + "</div>")
+                }
+            }
+            return parts.join("")
         }
 
         function formatTimestamp(iso) {
@@ -387,6 +506,8 @@ ApplicationWindow {
     Shortcut { sequence: "Home"; enabled: !win.typing; onActivated: itemListPane.jumpToEdge(false) }
     Shortcut { sequence: "Shift+G"; enabled: !win.typing; onActivated: itemListPane.jumpToEdge(true) }
     Shortcut { sequence: "End"; enabled: !win.typing; onActivated: itemListPane.jumpToEdge(true) }
+    Shortcut { sequence: "PgDown"; enabled: !win.typing; onActivated: itemListPane.moveSelection(8) }
+    Shortcut { sequence: "PgUp"; enabled: !win.typing; onActivated: itemListPane.moveSelection(-8) }
 
     Shortcut { sequence: "Space"; enabled: !win.typing; onActivated: itemListPane.toggleCurrentQueued() }
     Shortcut {
@@ -436,6 +557,9 @@ ApplicationWindow {
     Shortcut { sequence: "R"; enabled: !win.typing && win.mode === 1 && backend.queuedCount > 0; onActivated: queueDrawer.expanded = true }
 
     Shortcut { sequence: "U"; enabled: !win.typing && win.mode === 0; onActivated: detailPane.toggleCommandTab() }
+    Shortcut { sequence: "Y"; enabled: !win.typing && win.mode === 0; onActivated: detailPane.copyCommands() }
+    Shortcut { sequence: "Ctrl+A"; enabled: !win.typing && win.mode === 0; onActivated: backend.selectAllVisible() }
+    Shortcut { sequence: "H"; enabled: !win.typing; onActivated: dialogs.openHistoryBackups(backend.recentBackups.length > 0 ? 0 : 1, "") }
     Shortcut { sequence: "E"; enabled: !win.typing; onActivated: queueDrawer.expanded = !queueDrawer.expanded }
     Shortcut { sequence: "Ctrl+Return"; enabled: !dialogs.anyOpen; onActivated: queueDrawer.requestExecuteQueue() }
 
@@ -663,6 +787,9 @@ ApplicationWindow {
                         enabled: !backend.scanning
                         text: backend.scanning ? qsTr("Scanning…") : qsTr("Scan")
                         onClicked: backend.refreshLiveScan()
+                        ToolTip.visible: hovered
+                        ToolTip.delay: 450
+                        ToolTip.text: qsTr("Re-scan live system (Ctrl+R)")
                     }
 
                     OmakitButton {
@@ -670,6 +797,9 @@ ApplicationWindow {
                         implicitHeight: 28
                         text: qsTr("Open")
                         onClicked: backend.openManifestDialog()
+                        ToolTip.visible: hovered
+                        ToolTip.delay: 450
+                        ToolTip.text: qsTr("Open external manifest (Ctrl+O)")
                     }
 
                     OmakitButton {
@@ -677,14 +807,23 @@ ApplicationWindow {
                         implicitHeight: 28
                         text: qsTr("Export")
                         onClicked: backend.exportManifestDialog()
+                        ToolTip.visible: hovered
+                        ToolTip.delay: 450
+                        ToolTip.text: qsTr("Export manifest (Ctrl+E)")
                     }
 
                     OmakitButton {
-                        visible: backend.recentBackups.length > 0
+                        id: historyHeaderBtn
+                        objectName: "historyHeaderBtn"
                         compact: true
                         implicitHeight: 28
-                        text: qsTr("Backups (%1)").arg(themeUi.formatNumber(backend.recentBackups.length))
-                        onClicked: dialogs.openBackups()
+                        text: backend.recentBackups.length > 0
+                              ? qsTr("History (%1)").arg(themeUi.formatNumber(backend.recentBackups.length))
+                              : qsTr("History")
+                        onClicked: dialogs.openHistoryBackups(backend.recentBackups.length > 0 ? 0 : 1, "")
+                        ToolTip.visible: hovered
+                        ToolTip.delay: 450
+                        ToolTip.text: qsTr("Backups & activity history (H)")
                     }
 
                     OmakitButton {
@@ -696,6 +835,9 @@ ApplicationWindow {
                               ? qsTr("Queue (%1)").arg(themeUi.formatNumber(backend.queuedCount))
                               : qsTr("Queue")
                         onClicked: queueDrawer.expanded = !queueDrawer.expanded
+                        ToolTip.visible: hovered
+                        ToolTip.delay: 450
+                        ToolTip.text: qsTr("Expand or collapse Execution Queue (E)")
                     }
 
                     OmakitButton {
@@ -709,6 +851,9 @@ ApplicationWindow {
                         text: "?"
                         font.bold: true
                         onClicked: dialogs.toggleHelp()
+                        ToolTip.visible: hovered
+                        ToolTip.delay: 450
+                        ToolTip.text: qsTr("Keyboard shortcuts (?)")
                     }
                 }
 
@@ -832,93 +977,133 @@ ApplicationWindow {
                 }
             }
 
-            // === Two-Pane Main Workspace ===
-            RowLayout {
+            // === Resizable Two-Pane Workspace + Resizable Queue Drawer (SplitView) ===
+            SplitView {
+                id: workspaceSplit
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                spacing: 0
+                orientation: Qt.Vertical
 
-                // Left Pane: Filters + Item/Stack/Walkthrough List
-                Rectangle {
-                    Layout.preferredWidth: 360
-                    Layout.minimumWidth: 280
-                    Layout.fillHeight: true
-                    color: themeUi.surfaceColor
+                handle: Rectangle {
+                    implicitHeight: queueDrawer.expanded ? 5 : 1
+                    color: "transparent"
 
-                    ColumnLayout {
-                        anchors.fill: parent
-                        spacing: 0
-
-                        OmakitFilterBar {
-                            id: filterBar
-                            visible: win.mode === 0
-                            Layout.fillWidth: true
-                            ui: themeUi
-                            onSearchSubmitted: win.contentItem.forceActiveFocus()
-                            onSearchCancelled: win.contentItem.forceActiveFocus()
-                        }
-
-                        OmakitItemList {
-                            id: itemListPane
-                            Layout.fillWidth: true
-                            Layout.fillHeight: true
-                            ui: themeUi
-                            mode: win.mode
-                            onActivateCurrent: detailPane.triggerPrimaryAction()
-                        }
+                    Rectangle {
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: parent.width
+                        height: 1
+                        color: (queueDrawer.expanded && (SplitHandle.hovered || SplitHandle.pressed))
+                               ? theme.accent
+                               : themeUi.borderColor
                     }
                 }
 
-                // Vertical hairline divider
-                Rectangle {
-                    Layout.preferredWidth: 1
-                    Layout.fillHeight: true
-                    color: themeUi.borderColor
-                }
+                SplitView {
+                    id: mainSplit
+                    SplitView.fillHeight: true
+                    SplitView.minimumHeight: 180
+                    orientation: Qt.Horizontal
 
-                // Right Pane: StackLayout driven strictly by win.mode
-                StackLayout {
-                    Layout.fillWidth: true
-                    Layout.fillHeight: true
-                    currentIndex: win.mode
+                    handle: Rectangle {
+                        implicitWidth: 5
+                        color: "transparent"
 
-                    // Mode 0: Rich Detail Inspector
-                    Item {
-                        OmakitDetailPane {
-                            id: detailPane
-                            objectName: "detailPane"
+                        Rectangle {
+                            anchors.horizontalCenter: parent.horizontalCenter
+                            width: 1
+                            height: parent.height
+                            color: (SplitHandle.hovered || SplitHandle.pressed)
+                                   ? theme.accent
+                                   : themeUi.borderColor
+                        }
+                    }
+
+                    // Left Pane: Filters + Item/Stack/Walkthrough List
+                    Rectangle {
+                        id: leftPane
+                        SplitView.preferredWidth: backend.sidebarWidth
+                        SplitView.minimumWidth: 280
+                        SplitView.maximumWidth: 560
+                        color: themeUi.surfaceColor
+                        onWidthChanged: if (win.contentReady) layoutSaveTimer.restart()
+
+                        ColumnLayout {
                             anchors.fill: parent
-                            ui: themeUi
-                            rightToLeft: win.rightToLeft
-                            onRequestRunAction: function(id, isStack, actionKind, title) {
-                                dialogs.openConfirmAction(id, isStack, actionKind, title)
+                            spacing: 0
+
+                            OmakitFilterBar {
+                                id: filterBar
+                                visible: win.mode === 0
+                                Layout.fillWidth: true
+                                ui: themeUi
+                                onSearchSubmitted: win.contentItem.forceActiveFocus()
+                                onSearchCancelled: win.contentItem.forceActiveFocus()
                             }
-                            onRequestOpenBackups: dialogs.openBackups()
+
+                            OmakitItemList {
+                                id: itemListPane
+                                Layout.fillWidth: true
+                                Layout.fillHeight: true
+                                ui: themeUi
+                                mode: win.mode
+                                onActivateCurrent: detailPane.triggerPrimaryAction()
+                            }
                         }
                     }
 
-                    // Mode 1: Guided Walkthrough Decision Card
-                    Item {
-                        OmakitWalkthroughCard {
-                            id: walkthroughCard
-                            objectName: "walkthroughCard"
-                            anchors.fill: parent
-                            ui: themeUi
-                            rightToLeft: win.rightToLeft
-                            onRequestOpenQueue: queueDrawer.expanded = true
-                            onRequestExitWalkthrough: win.exitWalkthrough()
+                    // Right Pane: StackLayout driven strictly by win.mode
+                    StackLayout {
+                        SplitView.fillWidth: true
+                        SplitView.minimumWidth: 400
+                        currentIndex: win.mode
+
+                        // Mode 0: Rich Detail Inspector
+                        Item {
+                            OmakitDetailPane {
+                                id: detailPane
+                                objectName: "detailPane"
+                                anchors.fill: parent
+                                ui: themeUi
+                                rightToLeft: win.rightToLeft
+                                onRequestRunAction: function(id, isStack, actionKind, title) {
+                                    dialogs.openConfirmAction(id, isStack, actionKind, title)
+                                }
+                                onRequestOpenBackups: dialogs.openHistoryBackups(0, "")
+                                onRequestPreviewBackup: function(backupId) {
+                                    dialogs.openHistoryBackups(0, backupId)
+                                }
+                                onNoteEditingDone: win.contentItem.forceActiveFocus()
+                            }
+                        }
+
+                        // Mode 1: Guided Walkthrough Decision Card
+                        Item {
+                            OmakitWalkthroughCard {
+                                id: walkthroughCard
+                                objectName: "walkthroughCard"
+                                anchors.fill: parent
+                                ui: themeUi
+                                rightToLeft: win.rightToLeft
+                                onRequestOpenQueue: queueDrawer.expanded = true
+                                onRequestExitWalkthrough: win.exitWalkthrough()
+                            }
                         }
                     }
                 }
-            }
 
-            // === Bottom Collapsible Non-Blocking Execution Queue Drawer ===
-            OmakitQueueDrawer {
-                id: queueDrawer
-                objectName: "queueDrawer"
-                Layout.fillWidth: true
-                ui: themeUi
-                rightToLeft: win.rightToLeft
+                // === Bottom Collapsible Non-Blocking Execution Queue Drawer ===
+                OmakitQueueDrawer {
+                    id: queueDrawer
+                    objectName: "queueDrawer"
+                    SplitView.preferredHeight: expanded ? (chromeHeight + backend.queueDrawerHeight) : chromeHeight
+                    SplitView.minimumHeight: expanded ? (chromeHeight + 140) : chromeHeight
+                    SplitView.maximumHeight: expanded
+                                             ? Math.max(chromeHeight + 160, Math.min(chromeHeight + 560, workspaceSplit.height - 180))
+                                             : chromeHeight
+                    ui: themeUi
+                    rightToLeft: win.rightToLeft
+                    onHeightChanged: if (win.contentReady && expanded) layoutSaveTimer.restart()
+                }
             }
         }
     }

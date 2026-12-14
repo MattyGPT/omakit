@@ -183,6 +183,9 @@ Item {
                     color: modelData.active ? ui.alpha(modelData.accent, ui.pillAlpha) : "transparent"
                     border.width: 1
                     border.color: modelData.active ? ui.alpha(modelData.accent, 0.45) : ui.borderColor
+                    Accessible.role: Accessible.CheckBox
+                    Accessible.name: modelData.label
+                    Accessible.checked: modelData.active
 
                     RowLayout {
                         id: chipRow
@@ -671,6 +674,47 @@ Item {
                         cursorShape: Qt.PointingHandCursor
                         onClicked: backend.statusFilter = (selected && modelData.id !== "") ? "" : modelData.id
                     }
+                }
+            }
+
+            // Show Ignored toggle chip (appears when ignored items exist or toggle is on)
+            Rectangle {
+                id: ignoredChip
+                objectName: "showIgnoredChip"
+                visible: !backend.stacksScope && (backend.ignoredCount > 0 || backend.showIgnored)
+                implicitWidth: ignRow.implicitWidth + 12
+                implicitHeight: 22
+                radius: ui.pillRadius
+                color: backend.showIgnored ? ui.alpha(theme.accent, ui.pillAlpha) : "transparent"
+                border.width: 1
+                border.color: backend.showIgnored ? ui.alpha(theme.accent, 0.45) : ui.borderColor
+                Accessible.role: Accessible.CheckBox
+                Accessible.name: qsTr("Ignored")
+                Accessible.checked: backend.showIgnored
+
+                RowLayout {
+                    id: ignRow
+                    anchors.centerIn: parent
+                    spacing: 4
+
+                    Rectangle {
+                        Layout.preferredWidth: 5
+                        Layout.preferredHeight: 5
+                        radius: 3
+                        color: backend.showIgnored ? theme.accent : ui.tertiaryText
+                    }
+                    Label {
+                        text: qsTr("Ignored %1").arg(ui.formatNumber(backend.ignoredCount))
+                        font.pixelSize: ui.fontCaption
+                        font.weight: backend.showIgnored ? Font.DemiBold : Font.Normal
+                        color: backend.showIgnored ? theme.accent : ui.secondaryText
+                    }
+                }
+
+                MouseArea {
+                    anchors.fill: parent
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: backend.showIgnored = !backend.showIgnored
                 }
             }
         }

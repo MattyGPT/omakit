@@ -18,6 +18,7 @@ Item {
                                                 || !backend.showPersonal
                                                 || !backend.showMachineSpecific
                                                 || (!backend.stacksScope && !backend.showInactive)
+                                                || (!backend.stacksScope && !backend.showIgnored && backend.ignoredCount > 0)
                                                 || (!backend.stacksScope && backend.categoryFilter !== "")
                                                 || backend.statusFilter !== ""
 
@@ -177,6 +178,11 @@ Item {
         property string rowManifestUpdatedAt: ""
         property string rowMachineTimestampSource: ""
         property string rowDriftDirection: ""
+        property string rowUserNote: ""
+        property bool rowIgnored: false
+
+        Accessible.role: Accessible.ListItem
+        Accessible.name: tile.rowName
 
         readonly property bool selected: backend.selectedId === rowId && backend.selectedIsStack === rowIsStack
         readonly property color pillColor: ui.statusColor(rowLiveStatus, rowActive, rowIsStack)
@@ -300,12 +306,57 @@ Item {
                     spacing: 5
 
                     Label {
+                        id: rowTitleLbl
                         Layout.fillWidth: true
                         text: tile.rowName
                         font.pixelSize: ui.fontRowTitle
                         font.weight: tile.selected ? Font.DemiBold : Font.Medium
-                        color: tile.rowActive ? theme.foreground : ui.secondaryText
+                        color: (tile.rowActive && !tile.rowIgnored) ? theme.foreground : ui.secondaryText
                         elide: Text.ElideRight
+
+                        HoverHandler { id: titleHover }
+                        ToolTip.visible: titleHover.hovered && rowTitleLbl.truncated
+                        ToolTip.delay: 450
+                        ToolTip.text: tile.rowName
+                    }
+
+                    // Subtle user-note cue with hover preview
+                    Item {
+                        visible: tile.rowUserNote.length > 0
+                        implicitWidth: 14
+                        implicitHeight: 16
+
+                        HoverHandler { id: noteCueHover }
+
+                        Label {
+                            anchors.centerIn: parent
+                            text: "✎"
+                            font.pixelSize: ui.fontCaption
+                            color: theme.accent
+                        }
+
+                        ToolTip.visible: noteCueHover.hovered
+                        ToolTip.delay: 250
+                        ToolTip.text: tile.rowUserNote
+                    }
+
+                    // Ignored / muted cue
+                    Rectangle {
+                        visible: tile.rowIgnored
+                        implicitWidth: ignTag.implicitWidth + 8
+                        implicitHeight: 16
+                        radius: ui.pillRadius
+                        color: ui.subtleFill
+                        border.width: 1
+                        border.color: ui.borderColor
+
+                        Label {
+                            id: ignTag
+                            anchors.centerIn: parent
+                            text: qsTr("Ignored")
+                            font.pixelSize: Math.max(9, ui.fontCaption - 1)
+                            color: ui.tertiaryText
+                        }
                     }
 
                     // Non-portable badge (portable rows remain visually quiet).
@@ -516,6 +567,8 @@ Item {
                     required property string manifestUpdatedAt
                     required property string machineTimestampSource
                     required property string driftDirection
+                    required property string userNote
+                    required property bool ignored
 
                     width: ListView.view.width
                     rowIndex: index
@@ -534,6 +587,8 @@ Item {
                     rowManifestUpdatedAt: manifestUpdatedAt
                     rowMachineTimestampSource: machineTimestampSource
                     rowDriftDirection: driftDirection
+                    rowUserNote: userNote
+                    rowIgnored: ignored
 
                     onSelectRowClicked: {
                         itemList.currentIndex = index
@@ -774,6 +829,7 @@ Item {
                             backend.showPersonal = true
                             backend.showMachineSpecific = true
                             backend.showInactive = true
+                            backend.showIgnored = true
                             backend.categoryFilter = ""
                             backend.statusFilter = ""
                         }

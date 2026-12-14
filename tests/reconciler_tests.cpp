@@ -13,6 +13,7 @@
 
 #include "livereconciler.h"
 #include "manifeststore.h"
+#include "statestore.h"
 #include "systemscanner.h"
 
 namespace {
@@ -94,6 +95,8 @@ private slots:
     void parsesLiveSampleManifestIfPresent();
     void liveHostScanSanityIfOmarchyInstalled();
     void dualTimestampsSemanticHashAndDriftDirection();
+    void threeWayLiveVsManifestDiffAndPlainSummary();
+    void stateStoreHistoryScanIndexAndOverrides();
 };
 
 void ReconcilerTests::parseV10ManifestSynthesizesV11Metadata() {
@@ -1323,6 +1326,139 @@ void ReconcilerTests::dualTimestampsSemanticHashAndDriftDirection() {
     QCOMPARE(rPkg->liveStatus, omakit::LiveStatus::NotInstalled);
     QCOMPARE(rPkg->driftDirection, QStringLiteral("only_manifest"));
     QVERIFY(!rPkg->machineModifiedAt.isValid());
+}
+
+void ReconcilerTests::threeWayLiveVsManifestDiffAndPlainSummary() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+
+    omakit::SystemPaths paths = omakit::SystemPaths::systemDefaults();
+    paths.homeDir = dir.filePath(QStringLiteral("home"));
+    paths.omarchyShareDir = dir.filePath(QStringLiteral("omarchy-share"));
+    paths.etcDir = dir.filePath(QStringLiteral("etc"));
+
+    // Stock file vs manifest patch vs live machine edit (3-way diff!)
+    const QString stockPath = paths.omarchyShareDir + QStringLiteral("/config/hypr/bindings.lua");
+    QVERIFY(writeFile(stockPath, "line1\nline2\nline3\n"));
+    const QString livePath = paths.homeDir + QStringLiteral("/.config/hypr/bindings.lua");
+    QVERIFY(writeFile(livePath, "line1\nline2-live\nline3\nAPI_KEY=supersecretvalue123\n"));
+
+    omakit::ManifestDocument doc;
+    doc.machine.hostname = QStringLiteral("SourceBox");
+    doc.generatedAt = QStringLiteral("2026-12-01T12:00:00Z");
+
+    omakit::CustomizationItem cfg;
+    cfg.id = QStringLiteral("config:hypr/bindings.lua");
+    cfg.category = QStringLiteral("configs");
+    cfg.subcategory = QStringLiteral("hypr");
+    cfg.name = QStringLiteral("hypr: bindings.lua");
+    cfg.manifestStatus = QStringLiteral("locally_modified");
+    cfg.paths = {QStringLiteral("~/.config/hypr/bindings.lua")};
+    cfg.checkInstalled = {QStringLiteral("path_exists"), QStringLiteral("~/.config/hypr/bindings.lua"),
+                          QStringLiteral("sha256:0000")};
+    cfg.configDiff.stockPath = stockPath;
+    cfg.configDiff.unifiedDiff = QStringLiteral("--- stock\n+++ manifest\n@@ -1,3 +1,3 @@\n line1\n-line2\n+line2-manifest\n line3\n");
+    doc.items = {cfg};
+
+    omakit::ScanSnapshot live;
+    live.installedPackages.insert(QStringLiteral("omarchy"), QStringLiteral("4.6.1-1"));
+
+    const auto rec = omakit::LiveReconciler::reconcile(doc, live, paths, false);
+    const auto *rCfg = findItem(rec, cfg.id);
+    QVERIFY(rCfg);
+    QCOMPARE(rCfg->liveStatus, omakit::LiveStatus::Differs);
+    QCOMPARE(rCfg->configDiff.addedLines, 1);
+    QCOMPARE(rCfg->configDiff.removedLines, 1);
+    QVERIFY(!rCfg->configDiff.liveUnifiedDiff.isEmpty());
+    QVERIFY(rCfg->configDiff.liveUnifiedDiff.contains(QLatin1String("-line2-live")));
+    QVERIFY(rCfg->configDiff.liveUnifiedDiff.contains(QLatin1String("+line2-manifest")));
+    // Secrets from live file MUST be redacted in liveUnifiedDiff
+    QVERIFY(!rCfg->configDiff.liveUnifiedDiff.contains(QLatin1String("supersecretvalue123")));
+    QVERIFY(rCfg->configDiff.liveUnifiedDiff.contains(QLatin1String("[REDACTED]")));
+    QVERIFY(rCfg->configDiff.liveAddedLines >= 1);
+    QVERIFY(rCfg->configDiff.liveRemovedLines >= 2);
+    QVERIFY(rCfg->plainSummary.contains(QLatin1String("Differs from manifest")));
+}
+
+void ReconcilerTests::stateStoreHistoryScanIndexAndOverrides() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+
+    omakit::SystemPaths paths = omakit::SystemPaths::systemDefaults();
+    paths.homeDir = dir.filePath(QStringLiteral("home"));
+    paths.stateDir = dir.filePath(QStringLiteral("state"));
+    paths.backupDir = paths.stateDir + QStringLiteral("/backups");
+    paths.configDir = dir.filePath(QStringLiteral("config"));
+
+    omakit::StateStore store(paths);
+
+    // 1. Action history JSONL append, newest-first load, latest lookup, clear
+    omakit::ActionHistoryEntry e1;
+    e1.timestamp = QStringLiteral("2026-12-10T10:00:00Z");
+    e1.itemId = QStringLiteral("pkg:ghostty");
+    e1.itemName = QStringLiteral("Install ghostty");
+    e1.action = QStringLiteral("install");
+    e1.success = true;
+    e1.durationMs = 1234;
+    QVERIFY(store.appendHistory(e1));
+
+    omakit::ActionHistoryEntry e2 = e1;
+    e2.timestamp = QStringLiteral("2026-12-12T15:00:00Z");
+    e2.action = QStringLiteral("uninstall");
+    e2.backupId = QStringLiteral("20261212-ghostty");
+    QVERIFY(store.appendHistory(e2));
+
+    const auto loaded = store.loadHistory(50);
+    QCOMPARE(loaded.size(), 2);
+    QCOMPARE(loaded.at(0).action, QStringLiteral("uninstall")); // newest first
+    QCOMPARE(loaded.at(1).action, QStringLiteral("install"));
+    const auto latest = store.latestHistoryByItemId();
+    QCOMPARE(latest.value(QStringLiteral("pkg:ghostty")).backupId, QStringLiteral("20261212-ghostty"));
+
+    // 2. Scan index backfills missing OS timestamps and preserves firstSeen across scans
+    omakit::ManifestDocument doc;
+    doc.generatedAt = QStringLiteral("2026-12-01T00:00:00Z");
+    omakit::CustomizationItem it;
+    it.id = QStringLiteral("pkg:ghostty");
+    it.category = QStringLiteral("packages");
+    it.name = QStringLiteral("ghostty");
+    it.portability = omakit::Portability::Portable;
+    doc.items = {it};
+    QVERIFY(store.updateScanIndex(doc));
+    QCOMPARE(doc.items[0].machineTimestampSource, QStringLiteral("omakit_scan_index"));
+    const QDateTime firstSeen = doc.items[0].machineCreatedAt;
+    QVERIFY(firstSeen.isValid());
+
+    omakit::ManifestDocument doc2 = doc;
+    doc2.generatedAt = QStringLiteral("2026-12-14T00:00:00Z");
+    doc2.items[0].machineCreatedAt = {};
+    doc2.items[0].machineModifiedAt = {};
+    doc2.items[0].machineTimestampSource.clear();
+    QVERIFY(store.updateScanIndex(doc2));
+    QCOMPARE(doc2.items[0].machineCreatedAt, firstSeen);
+    QCOMPARE(doc2.items[0].machineModifiedAt, firstSeen); // unchanged fingerprint kept original timestamp
+
+    // 3. Overrides persistence & application
+    QHash<QString, omakit::ItemOverride> ovs;
+    ovs.insert(QStringLiteral("pkg:ghostty"),
+               {QStringLiteral("Primary dev terminal"), QStringLiteral("personal"), true});
+    QVERIFY(store.saveOverrides(ovs));
+    const auto ovLoaded = store.loadOverrides();
+    QCOMPARE(ovLoaded.value(QStringLiteral("pkg:ghostty")).note, QStringLiteral("Primary dev terminal"));
+    QCOMPARE(ovLoaded.value(QStringLiteral("pkg:ghostty")).portability, QStringLiteral("personal"));
+    QVERIFY(ovLoaded.value(QStringLiteral("pkg:ghostty")).ignored);
+
+    omakit::StateStore::applyOverrides(doc2, ovLoaded);
+    omakit::StateStore::enrichWithHistory(doc2, latest);
+    QCOMPARE(doc2.items[0].portability, omakit::Portability::Personal);
+    QCOMPARE(doc2.items[0].originalPortability, omakit::Portability::Portable);
+    QCOMPARE(doc2.items[0].userNote, QStringLiteral("Primary dev terminal"));
+    QVERIFY(doc2.items[0].ignored);
+    QCOMPARE(doc2.items[0].lastAppliedAction, QStringLiteral("uninstall"));
+    QCOMPARE(doc2.items[0].lastBackupId, QStringLiteral("20261212-ghostty"));
+
+    QVERIFY(store.clearHistory());
+    QVERIFY(store.loadHistory().isEmpty());
 }
 
 QTEST_MAIN(ReconcilerTests)

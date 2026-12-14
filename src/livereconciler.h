@@ -24,9 +24,22 @@ public:
     static void reconcileStack(CompositeStack &stack, const QHash<QString, CustomizationItem> &itemsById,
                                const SystemPaths &paths);
 
-    // Synthesize missing v1.1 fields (uninstall, checkInstalled, backupPaths,
-    // warnings, stackIds) when loading v1.0 manifests.
+    // Synthesize missing v1.1/v1.2 fields (uninstall, checkInstalled, backupPaths,
+    // warnings, stackIds) when loading older manifests.
     static void synthesizeMissingMetadata(ManifestDocument &doc);
+
+    // Generate a crisp 1-line plain-language summary for any item.
+    static QString buildPlainSummary(const CustomizationItem &item, bool isLocalAudit);
+
+    // Generate plain-language impact & reversibility summary for a single action plan.
+    static SafetySummary buildSafetySummary(const CustomizationItem &item, ActionKind action, const ActionPlan &plan,
+                                            const SystemPaths &paths);
+
+    // Generate plain-language impact & reversibility summary for a queued batch preflight.
+    static SafetySummary buildQueueSafetySummary(int jobCount, int elevatedCount, int destructiveCount,
+                                                 const QStringList &backupPaths, const QStringList &cascadeRemovals,
+                                                 const QStringList &stockBaseHits, bool blocked,
+                                                 const SystemPaths &paths);
 };
 
 } // namespace omakit
