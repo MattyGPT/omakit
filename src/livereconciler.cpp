@@ -1,5 +1,7 @@
 #include "livereconciler.h"
 
+#include "diffutil.h"
+
 #include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
@@ -1654,6 +1656,73 @@ ManifestDocument LiveReconciler::reconcile(const ManifestDocument &target, const
         itemsById.insert(item.id, item);
     }
 
+    // Compute diff line stats, 3-way live-vs-manifest diffs, and plain-language summaries.
+    for (CustomizationItem &item : result.items) {
+        if (!item.configDiff.unifiedDiff.isEmpty()) {
+            const DiffStats st = countUnifiedDiffLines(item.configDiff.unifiedDiff);
+            item.configDiff.addedLines = st.added;
+            item.configDiff.removedLines = st.removed;
+        } else if (!item.configDiff.content.isEmpty()) {
+            item.configDiff.addedLines = splitLines(item.configDiff.content).size();
+            item.configDiff.removedLines = 0;
+        }
+
+        item.configDiff.liveUnifiedDiff.clear();
+        item.configDiff.liveAddedLines = 0;
+        item.configDiff.liveRemovedLines = 0;
+
+        if (!isLocalAudit
+            && (item.liveStatus == LiveStatus::Differs
+                || (item.liveStatus == LiveStatus::ManualOnly
+                    && item.liveDetail.contains(QLatin1String("different content"))))
+            && !item.paths.isEmpty()) {
+            const QString rawTarget = item.paths.constFirst();
+            const QString resolvedLive = resolveSystemPath(rawTarget, paths);
+            if (QFileInfo(resolvedLive).isFile()) {
+                const QString liveText = readTextSmall(resolvedLive);
+                QString manifestText;
+                bool haveManifestText = false;
+
+                if (!item.configDiff.content.isEmpty()) {
+                    manifestText = item.configDiff.content;
+                    haveManifestText = true;
+                } else if (!item.configDiff.unifiedDiff.isEmpty()) {
+                    QString stockPath = item.configDiff.stockPath;
+                    if (stockPath.isEmpty() && rawTarget.startsWith(QLatin1String("~/.config/")))
+                        stockPath = paths.omarchyShareDir + QStringLiteral("/config/") + rawTarget.mid(10);
+                    else if (stockPath.isEmpty() && rawTarget == QLatin1String("~/.bashrc"))
+                        stockPath = paths.omarchyShareDir + QStringLiteral("/default/bashrc");
+                    if (!stockPath.isEmpty() && QFileInfo(stockPath).isFile()) {
+                        const QString stockText = readTextSmall(stockPath);
+                        bool ok = false;
+                        const QString reconstructed =
+                            applyUnifiedPatchInMemory(stockText, item.configDiff.unifiedDiff, &ok);
+                        if (ok) {
+                            manifestText = reconstructed;
+                            haveManifestText = true;
+                        }
+                    }
+                }
+
+                if (haveManifestText) {
+                    const QStringList dlines = computeUnifiedDiffLines(
+                        splitLines(liveText), splitLines(manifestText),
+                        QStringLiteral("This Machine: ") + rawTarget,
+                        QStringLiteral("Manifest: ") + rawTarget);
+                    if (!dlines.isEmpty()) {
+                        item.configDiff.liveUnifiedDiff = redactSecrets(dlines.join(QLatin1Char('\n')));
+                        const DiffStats lst = countUnifiedDiffLines(item.configDiff.liveUnifiedDiff);
+                        item.configDiff.liveAddedLines = lst.added;
+                        item.configDiff.liveRemovedLines = lst.removed;
+                    }
+                }
+            }
+        }
+
+        item.plainSummary = buildPlainSummary(item, isLocalAudit);
+        itemsById.insert(item.id, item);
+    }
+
     for (int i = 0; i < result.stacks.size(); ++i) {
         CompositeStack &stack = result.stacks[i];
         if (stack.manifestIndex < 0)
@@ -1662,6 +1731,235 @@ ManifestDocument LiveReconciler::reconcile(const ManifestDocument &target, const
     }
 
     return result;
+}
+
+QString LiveReconciler::buildPlainSummary(const CustomizationItem &item, bool isLocalAudit) {
+    if (!isLocalAudit && item.liveStatus == LiveStatus::Differs) {
+        if (item.configDiff.liveAddedLines > 0 || item.configDiff.liveRemovedLines > 0) {
+            return QStringLiteral("Differs from manifest (+%1 / -%2 lines)")
+                .arg(item.configDiff.liveAddedLines)
+                .arg(item.configDiff.liveRemovedLines);
+        }
+        if (!item.liveDetail.isEmpty())
+            return item.liveDetail;
+        return QStringLiteral("Local machine state differs from manifest");
+    }
+
+    if (!isLocalAudit && item.liveStatus == LiveStatus::NotInstalled) {
+        if (item.category == QLatin1String("packages")) {
+            if (item.subcategory == QLatin1String("aur") || item.source.type == QLatin1String("pacman-aur"))
+                return QStringLiteral("Not installed — available on AUR");
+            if (!item.source.repo.isEmpty())
+                return QStringLiteral("Not installed — available in %1").arg(item.source.repo);
+            return QStringLiteral("Not installed on this machine");
+        }
+        if (item.category == QLatin1String("configs"))
+            return QStringLiteral("Missing locally — review diff or apply config");
+        if (item.category == QLatin1String("services"))
+            return QStringLiteral("Service not enabled on this machine");
+        return QStringLiteral("Not present on this machine yet");
+    }
+
+    if (item.liveStatus == LiveStatus::RemovedFromStock)
+        return QStringLiteral("Removed stock Omarchy base package");
+
+    if (item.category == QLatin1String("configs")) {
+        if (item.configDiff.addedLines > 0 || item.configDiff.removedLines > 0) {
+            if (!item.configDiff.stockPath.isEmpty() || item.manifestStatus == QLatin1String("locally_modified")) {
+                return QStringLiteral("Overrides stock config (+%1 / -%2 lines)")
+                    .arg(item.configDiff.addedLines)
+                    .arg(item.configDiff.removedLines);
+            }
+            return QStringLiteral("User-added config (%1 lines)").arg(item.configDiff.addedLines);
+        }
+        return item.manifestStatus == QLatin1String("locally_modified")
+                   ? QStringLiteral("Modified relative to stock Omarchy")
+                   : QStringLiteral("User-added configuration file");
+    }
+
+    if (item.category == QLatin1String("packages")) {
+        const QString ver = item.source.version.isEmpty() ? QString() : QStringLiteral(" (%1)").arg(item.source.version);
+        if (item.subcategory == QLatin1String("aur") || item.source.type == QLatin1String("pacman-aur"))
+            return QStringLiteral("Installed via AUR%1").arg(ver);
+        if (!item.source.repo.isEmpty())
+            return QStringLiteral("Installed from %1%2").arg(item.source.repo, ver);
+        return QStringLiteral("Explicitly installed package%1").arg(ver);
+    }
+
+    if (item.category == QLatin1String("defaults")) {
+        if (!item.source.stock.isEmpty() && !item.source.current.isEmpty())
+            return QStringLiteral("Changed from %1 to %2").arg(item.source.stock, item.source.current);
+        return QStringLiteral("Customized Omarchy default");
+    }
+
+    if (item.category == QLatin1String("plugins")) {
+        if (!item.localModifications.isEmpty())
+            return item.active ? QStringLiteral("Active plugin with local edits")
+                               : QStringLiteral("Inactive plugin with local edits");
+        return item.active ? QStringLiteral("Active Omarchy shell plugin")
+                           : QStringLiteral("Installed shell plugin (inactive)");
+    }
+
+    if (item.category == QLatin1String("themes")) {
+        if (item.source.type == QLatin1String("stock-theme-overlay"))
+            return QStringLiteral("User overlay on stock Omarchy theme");
+        return item.active ? QStringLiteral("Active custom Omarchy theme")
+                           : QStringLiteral("Installed custom Omarchy theme");
+    }
+
+    if (item.category == QLatin1String("services")) {
+        const QString scope = (item.subcategory == QLatin1String("system")) ? QStringLiteral("system")
+                                                                            : QStringLiteral("user");
+        const QString kind = item.name.endsWith(QLatin1String(".timer")) ? QStringLiteral("timer")
+                                                                         : QStringLiteral("service");
+        const QString sched = item.details.value(QStringLiteral("schedule")).toString();
+        if (!sched.isEmpty())
+            return QStringLiteral("Enabled %1 %2 (%3)").arg(scope, kind, sched);
+        return QStringLiteral("Enabled %1 %2").arg(scope, kind);
+    }
+
+    if (item.category == QLatin1String("hooks"))
+        return QStringLiteral("Custom Omarchy lifecycle hook");
+    if (item.category == QLatin1String("webapps"))
+        return (item.subcategory == QLatin1String("webapp")) ? QStringLiteral("Custom Omarchy web app")
+                                                             : QStringLiteral("Custom desktop launcher");
+    if (item.category == QLatin1String("binaries"))
+        return QStringLiteral("Local executable in %1").arg(item.subcategory.isEmpty() ? QStringLiteral("~/.local/bin") : item.subcategory);
+    if (item.category == QLatin1String("languages"))
+        return QStringLiteral("Global runtime managed by mise");
+    if (item.category == QLatin1String("ai_agents"))
+        return QStringLiteral("Local AI model weights");
+    if (item.source.type == QLatin1String("etc-fstab") || item.source.type == QLatin1String("etc-file"))
+        return QStringLiteral("Protected /etc system file (manual only)");
+
+    return !item.liveDetail.isEmpty() ? item.liveDetail : item.description;
+}
+
+SafetySummary LiveReconciler::buildSafetySummary(const CustomizationItem &item, ActionKind action,
+                                                 const ActionPlan &plan, const SystemPaths &paths) {
+    SafetySummary s;
+    s.requiresRoot = plan.elevatedStepCount > 0;
+    s.willCreateBackup = !plan.backupPaths.isEmpty();
+    s.isDestructive = plan.destructiveStepCount > 0;
+    s.blocked = plan.blockedByStockBase;
+
+    const QString backupRoot = paths.tildePath(paths.backupDir);
+
+    if (plan.blockedByStockBase) {
+        s.impactText = QStringLiteral("Blocked: removing '%1' would affect protected stock Omarchy packages.")
+                           .arg(item.name);
+        s.reversibilityText = QStringLiteral("No changes will be applied while stock base packages are affected.");
+        return s;
+    }
+
+    if (!plan.automated || action == ActionKind::Manual) {
+        s.impactText = QStringLiteral("Manual review only — Omakit will not modify '%1' automatically.")
+                           .arg(item.name);
+        s.reversibilityText = QStringLiteral("Inspect the diff, paths, or vendor instructions before making manual edits.");
+        return s;
+    }
+
+    if (action == ActionKind::Install || action == ActionKind::RestoreStock) {
+        if (item.category == QLatin1String("packages")) {
+            s.impactText = (action == ActionKind::RestoreStock)
+                               ? QStringLiteral("Reinstalls stock Omarchy package '%1' from repositories.").arg(item.name)
+                               : QStringLiteral("Installs '%1' (%2) onto this machine.").arg(item.name, item.subcategory);
+            s.reversibilityText = QStringLiteral("Requires root (pkexec); can be removed cleanly later with cascade checks.");
+        } else if (item.category == QLatin1String("defaults")) {
+            s.impactText = QStringLiteral("Switches %1 to '%2'.").arg(item.subcategory, item.source.current);
+            s.reversibilityText = QStringLiteral("Reversible in 1 click back to stock (%1).").arg(item.source.stock);
+        } else if (item.category == QLatin1String("services")) {
+            s.impactText = QStringLiteral("Enables and starts systemd unit '%1'.").arg(item.name);
+            s.reversibilityText = s.requiresRoot
+                                      ? QStringLiteral("Requires root (pkexec); can be disabled anytime without deleting unit files.")
+                                      : QStringLiteral("Can be disabled anytime without deleting unit files.");
+        } else {
+            s.impactText = QStringLiteral("Installs or applies '%1' (%2 step(s)).").arg(item.name).arg(plan.steps.size());
+            s.reversibilityText = s.willCreateBackup
+                                      ? QStringLiteral("Automatic backup saved to %1 before changes.").arg(backupRoot)
+                                      : QStringLiteral("Can be reverted or removed later via Omakit.");
+        }
+        return s;
+    }
+
+    if (action == ActionKind::Disable) {
+        s.impactText = QStringLiteral("Disables '%1' without deleting its files on disk.").arg(item.name);
+        s.reversibilityText = QStringLiteral("Non-destructive — re-enable anytime with zero data loss.");
+        return s;
+    }
+
+    // Uninstall / Revert
+    if (item.category == QLatin1String("configs") && !item.paths.isEmpty()) {
+        s.impactText = !item.configDiff.stockPath.isEmpty()
+                           ? QStringLiteral("Replaces %1 with stock Omarchy defaults.").arg(item.paths.constFirst())
+                           : QStringLiteral("Removes user-added config %1.").arg(item.paths.constFirst());
+    } else if (item.category == QLatin1String("packages")) {
+        const int extraCount = std::max(0, static_cast<int>(plan.cascadeRemovals.size()) - 1);
+        s.impactText = extraCount > 0
+                           ? QStringLiteral("Removes package '%1' and %2 unneeded dependent package(s).")
+                                 .arg(item.name)
+                                 .arg(extraCount)
+                           : QStringLiteral("Removes package '%1' via pacman -Rns.").arg(item.name);
+    } else if (item.category == QLatin1String("defaults")) {
+        s.impactText = QStringLiteral("Reverts %1 back to stock Omarchy default (%2).")
+                           .arg(item.subcategory, item.source.stock);
+    } else {
+        s.impactText = QStringLiteral("Reverts or removes '%1' (%2 step(s)).").arg(item.name).arg(plan.steps.size());
+    }
+
+    if (s.willCreateBackup) {
+        s.reversibilityText = QStringLiteral("Automatic backup saved to %1 — 1-click restore anytime.").arg(backupRoot);
+    } else if (item.category == QLatin1String("packages") || item.category == QLatin1String("ai_agents")) {
+        s.reversibilityText = s.requiresRoot
+                                  ? QStringLiteral("Requires root (pkexec); can be reinstalled from upstream repositories.")
+                                  : QStringLiteral("Removed without local copy; re-downloadable from upstream.");
+    } else {
+        s.reversibilityText = s.requiresRoot
+                                  ? QStringLiteral("Requires root (pkexec); review commands before running.")
+                                  : QStringLiteral("Reversible by re-applying from manifest or Omarchy defaults.");
+    }
+    return s;
+}
+
+SafetySummary LiveReconciler::buildQueueSafetySummary(int jobCount, int elevatedCount, int destructiveCount,
+                                                      const QStringList &backupPaths,
+                                                      const QStringList &cascadeRemovals,
+                                                      const QStringList &stockBaseHits, bool blocked,
+                                                      const SystemPaths &paths) {
+    SafetySummary s;
+    s.requiresRoot = elevatedCount > 0;
+    s.willCreateBackup = !backupPaths.isEmpty();
+    s.isDestructive = destructiveCount > 0;
+    s.blocked = blocked;
+
+    const QString backupRoot = paths.tildePath(paths.backupDir);
+    if (blocked) {
+        s.impactText = QStringLiteral("Blocked: queued package removal hits protected stock Omarchy packages (%1).")
+                           .arg(stockBaseHits.join(QStringLiteral(", ")));
+        s.reversibilityText = QStringLiteral("Remove the blocked package step(s) from the queue before running.");
+        return s;
+    }
+
+    QStringList parts;
+    parts << QStringLiteral("%1 queued step(s)").arg(jobCount);
+    if (elevatedCount > 0)
+        parts << QStringLiteral("%1 elevated").arg(elevatedCount);
+    if (destructiveCount > 0)
+        parts << QStringLiteral("%1 destructive").arg(destructiveCount);
+    if (!cascadeRemovals.isEmpty())
+        parts << QStringLiteral("%1 total package(s) removed").arg(cascadeRemovals.size());
+    s.impactText = QStringLiteral("Will execute ") + parts.join(QStringLiteral(", ")) + QLatin1Char('.');
+
+    if (s.willCreateBackup) {
+        s.reversibilityText = QStringLiteral("%1 path(s) will be snapshotted to %2 before editing — 1-click restore anytime.")
+                                  .arg(backupPaths.size())
+                                  .arg(backupRoot);
+    } else if (s.requiresRoot) {
+        s.reversibilityText = QStringLiteral("Batched pkexec elevation with Omarchy polkit prompts.");
+    } else {
+        s.reversibilityText = QStringLiteral("Runs unprivileged user actions with live output streaming.");
+    }
+    return s;
 }
 
 } // namespace omakit

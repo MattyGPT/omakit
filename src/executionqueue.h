@@ -48,7 +48,11 @@ public:
         ExitCodeRole,
         ErrorTextRole,
         BackupDirRole,
+        BackupIdRole,
         LogRole,
+        StartedAtRole,
+        FinishedAtRole,
+        DurationMsRole,
     };
     Q_ENUM(Roles)
 

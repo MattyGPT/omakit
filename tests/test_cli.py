@@ -190,6 +190,85 @@ class OmakitCliTests(unittest.TestCase):
             self.assertEqual(sp["items"][0]["section_group"], "not_installed")
             self.assertTrue(sp["items"][0]["manifest_updated_at"])
 
+            # --check exits 2 when drift (not_installed) exists, 0 when only manual/in-sync items match
+            chk_drift = run_omakit("diff", str(mf), "--check", "--portability", "portable", "--json")
+            self.assertEqual(chk_drift.returncode, 2)
+            self.assertTrue(json.loads(chk_drift.stdout)["drift_detected"])
+
+            chk_ok = run_omakit("diff", str(mf), "--check", "--portability", "personal", "--json")
+            self.assertEqual(chk_ok.returncode, 0, chk_ok.stderr)
+            self.assertFalse(json.loads(chk_ok.stdout)["drift_detected"])
+
+            # show subcommand
+            shown = run_omakit("show", "pkg:omakit-nonexistent-test-pkg", "--manifest", str(mf), "--json")
+            self.assertEqual(shown.returncode, 0, shown.stderr)
+            spay = json.loads(shown.stdout)
+            self.assertEqual(spay["id"], "pkg:omakit-nonexistent-test-pkg")
+            self.assertIn("plain_summary", spay)
+            self.assertIn("safety_summary", spay)
+            self.assertIn("timestamps", spay)
+
+    def test_history_backups_and_restore_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            config_dir = Path(tmp) / "config"
+            target_file = Path(tmp) / "sample.conf"
+            target_file.write_text("k=current\n", encoding="utf-8")
+
+            # Seed a valid backup snapshot inside isolated OMAKIT_STATE_DIR
+            bdir = state_dir / "backups" / "20261214T120000000Z-sample"
+            (bdir / "files").mkdir(parents=True)
+            (bdir / "files" / "000-sample.conf").write_text("k=backedup\n", encoding="utf-8")
+            (bdir / "metadata.json").write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "backupId": bdir.name,
+                        "timestamp": "2026-12-14T12:00:00.000Z",
+                        "itemId": "config:sample",
+                        "itemName": "sample.conf",
+                        "entries": [
+                            {
+                                "originalPath": str(target_file),
+                                "displayPath": str(target_file),
+                                "backupRelPath": "files/000-sample.conf",
+                                "isDir": False,
+                                "isSymlink": False,
+                                "mode": 0o644,
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            env = {"OMAKIT_STATE_DIR": str(state_dir), "OMAKIT_CONFIG_DIR": str(config_dir)}
+
+            blist = run_omakit("backups", "--json", env_override=env)
+            self.assertEqual(blist.returncode, 0, blist.stderr)
+            bdata = json.loads(blist.stdout)
+            self.assertEqual(bdata["count"], 1)
+            self.assertGreater(bdata["total_bytes"], 0)
+
+            rdiff = run_omakit("restore", bdir.name, "--diff", "--json", env_override=env)
+            self.assertEqual(rdiff.returncode, 0, rdiff.stderr)
+            rdata = json.loads(rdiff.stdout)
+            self.assertTrue(rdata["dry_run"])
+            self.assertEqual(rdata["entries"][0]["status"], "modified")
+            self.assertIn("+k=backedup", rdata["entries"][0]["unified_diff"])
+            self.assertEqual(target_file.read_text(encoding="utf-8"), "k=current\n")
+
+            rapply = run_omakit("restore", bdir.name, "--yes", "--json", env_override=env)
+            self.assertEqual(rapply.returncode, 0, rapply.stderr)
+            self.assertTrue(json.loads(rapply.stdout)["restored"])
+            self.assertEqual(target_file.read_text(encoding="utf-8"), "k=backedup\n")
+
+            hist = run_omakit("history", "--json", env_override=env)
+            self.assertEqual(hist.returncode, 0, hist.stderr)
+            hdata = json.loads(hist.stdout)
+            self.assertEqual(hdata["count"], 1)
+            self.assertEqual(hdata["entries"][0]["action"], "restore")
+            self.assertTrue(hdata["entries"][0]["success"])
+
     def test_plan_install_uninstall_and_unknown_id(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             mf = Path(tmp) / "fixture.json"

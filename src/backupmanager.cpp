@@ -1,7 +1,10 @@
 #include "backupmanager.h"
 
+#include "diffutil.h"
+
 #include <QDateTime>
 #include <QDir>
+#include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
@@ -386,6 +389,16 @@ bool parseMetadataFile(const QString &backupDirPath, BackupRecord *recordOut, QJ
         rec.itemName = root.value(QStringLiteral("label")).toString();
     rec.createdAt = root.value(QStringLiteral("timestamp")).toString();
 
+    qint64 totalBytes = 0;
+    {
+        QDirIterator sizeIt(rec.backupDir, QDir::Files | QDir::Hidden | QDir::NoSymLinks, QDirIterator::Subdirectories);
+        while (sizeIt.hasNext()) {
+            sizeIt.next();
+            totalBytes += sizeIt.fileInfo().size();
+        }
+    }
+    rec.sizeBytes = totalBytes;
+
     const QJsonArray entries = root.value(QStringLiteral("entries")).toArray();
     for (const QJsonValue &val : entries) {
         const QJsonObject e = val.toObject();
@@ -563,7 +576,223 @@ BackupManager::BackupResult BackupManager::createBackup(const QString &itemId, c
 
     result.ok = true;
     result.record = record;
+    qint64 totalBytes = 0;
+    {
+        QDirIterator sizeIt(finalDir, QDir::Files | QDir::Hidden | QDir::NoSymLinks, QDirIterator::Subdirectories);
+        while (sizeIt.hasNext()) {
+            sizeIt.next();
+            totalBytes += sizeIt.fileInfo().size();
+        }
+    }
+    result.record.sizeBytes = totalBytes;
     return result;
+}
+
+qint64 BackupManager::totalBackupBytes() const {
+    qint64 total = 0;
+    for (const BackupRecord &rec : listBackups(0))
+        total += rec.sizeBytes;
+    return total;
+}
+
+BackupDiffPreview BackupManager::previewRestoreDiff(const QString &backupId) const {
+    BackupDiffPreview preview;
+    preview.backupId = backupId;
+    if (backupId.trimmed().isEmpty()) {
+        preview.error = QStringLiteral("Backup ID is empty");
+        return preview;
+    }
+
+    QString backupDirPath;
+    if (QDir::isAbsolutePath(backupId)) {
+        backupDirPath = QDir::cleanPath(backupId);
+    } else {
+        if (backupId.contains(QLatin1Char('/')) || backupId.contains(QLatin1Char('\\'))
+            || backupId == QLatin1String(".") || backupId == QLatin1String("..")
+            || backupId.contains(QLatin1String(".."))) {
+            preview.error = QStringLiteral("Invalid backup ID: %1").arg(backupId);
+            return preview;
+        }
+        backupDirPath = QDir::cleanPath(m_paths.backupDir + QLatin1Char('/') + backupId);
+    }
+
+    BackupRecord rec;
+    QJsonArray entries;
+    QString parseErr;
+    if (!parseMetadataFile(backupDirPath, &rec, &entries, &parseErr)) {
+        preview.error = parseErr;
+        return preview;
+    }
+
+    auto readFileBytes = [](const QString &p, qint64 maxBytes = 256000) -> QByteArray {
+        QFile f(p);
+        if (!f.open(QIODevice::ReadOnly))
+            return {};
+        return f.read(maxBytes);
+    };
+    auto isBinaryBytes = [](const QByteArray &b) -> bool {
+        const qsizetype limit = std::min<qsizetype>(b.size(), 4096);
+        return b.left(limit).contains('\0');
+    };
+
+    auto diffOneFile = [&](const QString &origPath, const QString &storedPath) {
+        BackupDiffEntry e;
+        e.path = origPath;
+        e.displayPath = m_paths.tildePath(origPath);
+
+        const QByteArray backupBytes = readFileBytes(storedPath);
+        const bool liveExists = QFileInfo::exists(origPath);
+        if (!liveExists) {
+            e.status = QStringLiteral("missing");
+            if (isBinaryBytes(backupBytes)) {
+                e.unifiedDiff = QStringLiteral("# Binary file missing on disk (will be restored)");
+            } else {
+                const QStringList backupLines = splitLines(QString::fromUtf8(backupBytes));
+                const QStringList diffLines = computeUnifiedDiffLines(
+                    {}, backupLines, QStringLiteral("(missing) ") + e.displayPath,
+                    QStringLiteral("(backup) ") + e.displayPath);
+                e.unifiedDiff = redactSecrets(diffLines.join(QLatin1Char('\n')));
+                const DiffStats st = countUnifiedDiffLines(e.unifiedDiff);
+                e.addedLines = st.added;
+                e.removedLines = st.removed;
+            }
+            preview.totalAdded += e.addedLines;
+            preview.totalRemoved += e.removedLines;
+            preview.entries.append(e);
+            return;
+        }
+
+        const QByteArray liveBytes = readFileBytes(origPath);
+        if (liveBytes == backupBytes && QFileInfo(origPath).size() == QFileInfo(storedPath).size()) {
+            e.status = QStringLiteral("identical");
+            preview.entries.append(e);
+            return;
+        }
+
+        if (isBinaryBytes(liveBytes) || isBinaryBytes(backupBytes)) {
+            e.status = QStringLiteral("binary");
+            e.unifiedDiff = QStringLiteral("# Binary files differ (%1 bytes live vs %2 bytes backup)")
+                                .arg(QFileInfo(origPath).size())
+                                .arg(QFileInfo(storedPath).size());
+            preview.entries.append(e);
+            return;
+        }
+
+        e.status = QStringLiteral("modified");
+        const QStringList liveLines = splitLines(QString::fromUtf8(liveBytes));
+        const QStringList backupLines = splitLines(QString::fromUtf8(backupBytes));
+        const QStringList diffLines = computeUnifiedDiffLines(
+            liveLines, backupLines, QStringLiteral("Current: ") + e.displayPath,
+            QStringLiteral("Backup: ") + e.displayPath);
+        e.unifiedDiff = redactSecrets(diffLines.join(QLatin1Char('\n')));
+        const DiffStats st = countUnifiedDiffLines(e.unifiedDiff);
+        e.addedLines = st.added;
+        e.removedLines = st.removed;
+        preview.totalAdded += e.addedLines;
+        preview.totalRemoved += e.removedLines;
+        preview.entries.append(e);
+    };
+
+    for (const QJsonValue &val : entries) {
+        const QJsonObject obj = val.toObject();
+        const QString origClean = QDir::cleanPath(m_paths.expandHome(obj.value(QStringLiteral("originalPath")).toString()));
+        const QString relPath = obj.value(QStringLiteral("backupRelPath")).toString();
+        if (!isSafeRelativeBackupPath(relPath))
+            continue;
+        const QString storedFull = QDir::cleanPath(backupDirPath + QLatin1Char('/') + relPath);
+        if (!isPathWithin(storedFull, QDir::cleanPath(backupDirPath)))
+            continue;
+
+        const bool isDir = obj.value(QStringLiteral("isDir")).toBool();
+        const bool isSymlink = obj.value(QStringLiteral("isSymlink")).toBool();
+        if (isSymlink) {
+            BackupDiffEntry e;
+            e.path = origClean;
+            e.displayPath = m_paths.tildePath(origClean);
+            const QString storedTarget = obj.value(QStringLiteral("symlinkTarget")).toString();
+            QString liveTarget;
+            if (!readSymlinkTarget(origClean, &liveTarget, nullptr)) {
+                e.status = QStringLiteral("missing");
+                e.addedLines = 1;
+                e.unifiedDiff = QStringLiteral("+symlink -> %1").arg(storedTarget);
+            } else if (liveTarget == storedTarget) {
+                e.status = QStringLiteral("identical");
+            } else {
+                e.status = QStringLiteral("modified");
+                e.addedLines = 1;
+                e.removedLines = 1;
+                e.unifiedDiff = QStringLiteral("-symlink -> %1\n+symlink -> %2").arg(liveTarget, storedTarget);
+            }
+            preview.totalAdded += e.addedLines;
+            preview.totalRemoved += e.removedLines;
+            preview.entries.append(e);
+        } else if (isDir) {
+            int visited = 0;
+            QDirIterator it(storedFull, QDir::Files | QDir::Hidden | QDir::NoSymLinks, QDirIterator::Subdirectories);
+            while (it.hasNext() && visited < 40) {
+                const QString sf = it.next();
+                if (sf.contains(QLatin1String("/.git/")))
+                    continue;
+                ++visited;
+                const QString rel = QDir(storedFull).relativeFilePath(sf);
+                diffOneFile(origClean + QLatin1Char('/') + rel, sf);
+            }
+        } else {
+            diffOneFile(origClean, storedFull);
+        }
+    }
+
+    preview.ok = true;
+    return preview;
+}
+
+bool BackupManager::deleteBackup(const QString &backupId, QString *errorOut) const {
+    if (backupId.trimmed().isEmpty() || backupId.contains(QLatin1Char('/')) || backupId.contains(QLatin1Char('\\'))
+        || backupId == QLatin1String(".") || backupId == QLatin1String("..")
+        || backupId.contains(QLatin1String(".."))) {
+        if (errorOut)
+            *errorOut = QStringLiteral("Invalid backup ID: %1").arg(backupId);
+        return false;
+    }
+    const QString rootClean = QDir::cleanPath(m_paths.backupDir);
+    const QString targetDir = QDir::cleanPath(rootClean + QLatin1Char('/') + backupId);
+    if (rootClean.isEmpty() || targetDir == rootClean || !isPathWithin(targetDir, rootClean)) {
+        if (errorOut)
+            *errorOut = QStringLiteral("Refusing to delete path outside backup directory: %1").arg(targetDir);
+        return false;
+    }
+    if (!QFileInfo(targetDir).isDir()) {
+        if (errorOut)
+            *errorOut = QStringLiteral("Backup not found: %1").arg(backupId);
+        return false;
+    }
+    if (!makeWritableRecursivelyForRemoval(targetDir)) {
+        if (errorOut)
+            *errorOut = QStringLiteral("Failed to remove backup directory: %1").arg(targetDir);
+        return false;
+    }
+    return true;
+}
+
+BackupManager::PruneResult BackupManager::pruneBackups(int keepCount, int keepDays) const {
+    PruneResult res;
+    const QList<BackupRecord> all = listBackups(0); // newest-first
+    const QDateTime cutoff = (keepDays > 0) ? QDateTime::currentDateTimeUtc().addDays(-keepDays) : QDateTime{};
+
+    for (int i = 0; i < all.size(); ++i) {
+        const BackupRecord &rec = all.at(i);
+        const bool keepByCount = (keepCount > 0 && i < keepCount);
+        const QDateTime created = parseIsoTimestamp(rec.createdAt);
+        const bool keepByAge = (cutoff.isValid() && created.isValid() && created >= cutoff);
+        if (keepByCount || keepByAge)
+            continue;
+        if (deleteBackup(rec.backupId)) {
+            ++res.removedCount;
+            res.freedBytes += rec.sizeBytes;
+            res.removedIds.append(rec.backupId);
+        }
+    }
+    return res;
 }
 
 QList<BackupRecord> BackupManager::listBackups(int maxCount) const {

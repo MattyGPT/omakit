@@ -10,6 +10,7 @@
 #include "executionqueue.h"
 #include "filepicker.h"
 #include "itemmodel.h"
+#include "statestore.h"
 #include "systemscanner.h"
 #include "types.h"
 
@@ -41,6 +42,7 @@ class Backend : public QObject {
     Q_PROPERTY(bool showPersonal READ showPersonal WRITE setShowPersonal NOTIFY filterStateChanged)
     Q_PROPERTY(bool showMachineSpecific READ showMachineSpecific WRITE setShowMachineSpecific NOTIFY filterStateChanged)
     Q_PROPERTY(bool showInactive READ showInactive WRITE setShowInactive NOTIFY filterStateChanged)
+    Q_PROPERTY(bool showIgnored READ showIgnored WRITE setShowIgnored NOTIFY filterStateChanged)
     Q_PROPERTY(QString categoryFilter READ categoryFilter WRITE setCategoryFilter NOTIFY filterStateChanged)
     Q_PROPERTY(QString statusFilter READ statusFilter WRITE setStatusFilter NOTIFY filterStateChanged)
     Q_PROPERTY(QVariantList categoryOptions READ categoryOptions NOTIFY stateChanged)
@@ -65,6 +67,7 @@ class Backend : public QObject {
     Q_PROPERTY(int differsCount READ differsCount NOTIFY stateChanged)
     Q_PROPERTY(int removedStockCount READ removedStockCount NOTIFY stateChanged)
     Q_PROPERTY(int manualCount READ manualCount NOTIFY stateChanged)
+    Q_PROPERTY(int ignoredCount READ ignoredCount NOTIFY stateChanged)
 
     // --- Models ---
     Q_PROPERTY(QAbstractItemModel *itemsModel READ itemsModel CONSTANT)
@@ -99,8 +102,14 @@ class Backend : public QObject {
     Q_PROPERTY(bool hasQueuedJobs READ hasQueuedJobs NOTIFY queueStateChanged)
     Q_PROPERTY(bool hasDestructiveQueued READ hasDestructiveQueued NOTIFY queueStateChanged)
 
-    // --- Backups ---
+    // --- Backups, History & Persisted Layout ---
     Q_PROPERTY(QVariantList recentBackups READ recentBackups NOTIFY backupsChanged)
+    Q_PROPERTY(qint64 backupsTotalBytes READ backupsTotalBytes NOTIFY backupsChanged)
+    Q_PROPERTY(QVariantList actionHistory READ actionHistory NOTIFY historyChanged)
+    Q_PROPERTY(int windowWidth READ windowWidth WRITE setWindowWidth NOTIFY layoutChanged)
+    Q_PROPERTY(int windowHeight READ windowHeight WRITE setWindowHeight NOTIFY layoutChanged)
+    Q_PROPERTY(int sidebarWidth READ sidebarWidth WRITE setSidebarWidth NOTIFY layoutChanged)
+    Q_PROPERTY(int queueDrawerHeight READ queueDrawerHeight WRITE setQueueDrawerHeight NOTIFY layoutChanged)
 
 public:
     explicit Backend(const omakit::SystemPaths &paths = omakit::SystemPaths::systemDefaults(),
@@ -134,6 +143,8 @@ public:
     void setShowMachineSpecific(bool show);
     bool showInactive() const { return m_showInactive; }
     void setShowInactive(bool show);
+    bool showIgnored() const { return m_showIgnored; }
+    void setShowIgnored(bool show);
     QString categoryFilter() const { return m_categoryFilter; }
     void setCategoryFilter(const QString &category);
     QString statusFilter() const { return m_statusFilter; }
@@ -163,6 +174,7 @@ public:
     int differsCount() const { return m_differsCount; }
     int removedStockCount() const { return m_removedStockCount; }
     int manualCount() const { return m_manualCount; }
+    int ignoredCount() const { return m_ignoredCount; }
 
     // Models
     QAbstractItemModel *itemsModel() { return &m_itemProxy; }
@@ -200,6 +212,16 @@ public:
     bool hasDestructiveQueued() const { return m_queue.hasDestructiveQueued(); }
 
     QVariantList recentBackups() const { return m_recentBackups; }
+    qint64 backupsTotalBytes() const { return m_backupsTotalBytes; }
+    QVariantList actionHistory() const { return m_actionHistory; }
+    int windowWidth() const { return m_windowWidth; }
+    void setWindowWidth(int w);
+    int windowHeight() const { return m_windowHeight; }
+    void setWindowHeight(int h);
+    int sidebarWidth() const { return m_sidebarWidth; }
+    void setSidebarWidth(int w);
+    int queueDrawerHeight() const { return m_queueDrawerHeight; }
+    void setQueueDrawerHeight(int h);
 
     // --- QML Actions ---
     Q_INVOKABLE void selectItem(const QString &id);
@@ -243,7 +265,15 @@ public:
     Q_INVOKABLE void revealPath(const QString &path);
     Q_INVOKABLE void copyToClipboard(const QString &text);
     Q_INVOKABLE void restoreBackup(const QString &backupId);
+    Q_INVOKABLE QVariantMap previewBackupDiff(const QString &backupId) const;
+    Q_INVOKABLE bool deleteBackup(const QString &backupId);
+    Q_INVOKABLE QVariantMap pruneBackups(int keepCount, int keepDays = 0);
     Q_INVOKABLE void refreshBackups();
+    Q_INVOKABLE void clearActionHistory();
+    Q_INVOKABLE void refreshActionHistory();
+    Q_INVOKABLE void setItemNote(const QString &id, const QString &note);
+    Q_INVOKABLE void setItemPortabilityOverride(const QString &id, const QString &tier);
+    Q_INVOKABLE void setItemIgnored(const QString &id, bool ignored);
     Q_INVOKABLE void dismissErrorBanner();
     Q_INVOKABLE void dismissNoticeBanner();
 
@@ -259,6 +289,8 @@ signals:
     void walkthroughChanged();
     void queueStateChanged();
     void backupsChanged();
+    void historyChanged();
+    void layoutChanged();
     void bannerChanged();
 
 private:
@@ -272,8 +304,12 @@ private:
     void syncQueueSelectionStates();
     void loadSortPreferences();
     void saveSortPreferences() const;
+    void loadLayoutPreferences();
+    void saveLayoutPreferences() const;
     void applySortConfig();
     QString preferencesFilePath() const;
+    void recordJobHistory(const QString &jobId, omakit::JobStatus status);
+    QVariantList backupsForItem(const QString &itemId) const;
     void requestAsyncCascadeCheck(const QString &pkgName) const;
     QVariantMap buildItemDetailMap(const omakit::CustomizationItem &item) const;
     QVariantMap buildStackDetailMap(const omakit::CompositeStack &stack) const;
@@ -289,6 +325,7 @@ private:
 
     omakit::SystemScanner m_scanner;
     omakit::BackupManager m_backupManager;
+    omakit::StateStore m_stateStore;
     omakit::ActionPlanner m_planner;
     omakit::ExecutionQueue m_queue;
 
@@ -314,6 +351,7 @@ private:
     bool m_showPersonal = true;
     bool m_showMachineSpecific = true;
     bool m_showInactive = false;
+    bool m_showIgnored = false;
     QString m_categoryFilter;
     QString m_statusFilter;
     QVariantList m_categoryOptions;
@@ -335,6 +373,7 @@ private:
     int m_differsCount = 0;
     int m_removedStockCount = 0;
     int m_manualCount = 0;
+    int m_ignoredCount = 0;
 
     QString m_selectedId;
     bool m_selectedIsStack = false;
@@ -351,4 +390,13 @@ private:
     QVariantMap m_walkthroughCurrent;
 
     QVariantList m_recentBackups;
+    qint64 m_backupsTotalBytes = 0;
+    QVariantList m_actionHistory;
+    QHash<QString, omakit::ItemOverride> m_overrides;
+    QHash<QString, QString> m_jobBeforeStatus;
+
+    int m_windowWidth = 1200;
+    int m_windowHeight = 780;
+    int m_sidebarWidth = 360;
+    int m_queueDrawerHeight = 240;
 };

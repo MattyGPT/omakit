@@ -96,6 +96,17 @@ int walkthroughDependencyRank(const omakit::CustomizationItem &it) {
     return 13;
 }
 
+QVariantMap safetySummaryToMap(const omakit::SafetySummary &s) {
+    return {
+        {"impactText", s.impactText},
+        {"reversibilityText", s.reversibilityText},
+        {"requiresRoot", s.requiresRoot},
+        {"willCreateBackup", s.willCreateBackup},
+        {"isDestructive", s.isDestructive},
+        {"blocked", s.blocked},
+    };
+}
+
 } // namespace
 
 Backend::Backend(const omakit::SystemPaths &paths, FilePicker *picker, bool autoScan, QObject *parent)
@@ -105,12 +116,15 @@ Backend::Backend(const omakit::SystemPaths &paths, FilePicker *picker, bool auto
       m_ownsPicker(picker == nullptr),
       m_scanner(paths, this),
       m_backupManager(paths),
+      m_stateStore(paths),
       m_planner(paths),
       m_queue(paths, this) {
     m_itemProxy.setSourceModel(&m_itemModel);
     m_stackProxy.setSourceModel(&m_stackModel);
     m_stackProxy.setItemsModel(&m_itemModel);
+    m_overrides = m_stateStore.loadOverrides();
     loadSortPreferences();
+    loadLayoutPreferences();
     applySortConfig();
 
     connect(&m_itemProxy, &omakit::ItemFilterProxyModel::filterChanged, this, &Backend::filterStateChanged);
@@ -119,6 +133,7 @@ Backend::Backend(const omakit::SystemPaths &paths, FilePicker *picker, bool auto
     connect(&m_scanner, &omakit::SystemScanner::scanStarted, this, &Backend::scanStateChanged);
     connect(&m_scanner, &omakit::SystemScanner::scanFinished, this, [this](const omakit::ScanSnapshot &snapshot) {
         m_liveSnapshot = snapshot;
+        m_stateStore.updateScanIndex(m_liveSnapshot.manifest);
         m_cascadeCache.clear();
         m_cascadeInFlight.clear();
         ++m_cascadeGen;
@@ -136,8 +151,18 @@ Backend::Backend(const omakit::SystemPaths &paths, FilePicker *picker, bool auto
         rebuildSelectedDetail();
         emit queueStateChanged();
     });
+    connect(&m_queue, &omakit::ExecutionQueue::jobStarted, this, [this](const QString &jobId, const QString &) {
+        for (const auto &job : m_queue.jobs()) {
+            if (job.jobId == jobId) {
+                if (const auto *it = m_itemModel.findById(job.step.itemId))
+                    m_jobBeforeStatus.insert(jobId, omakit::liveStatusToString(it->liveStatus));
+                break;
+            }
+        }
+    });
     connect(&m_queue, &omakit::ExecutionQueue::jobFinished, this,
-            [this](const QString &, omakit::JobStatus status, const QStringList &) {
+            [this](const QString &jobId, omakit::JobStatus status, const QStringList &) {
+                recordJobHistory(jobId, status);
                 if (status == omakit::JobStatus::Succeeded)
                     refreshBackups();
             });
@@ -194,6 +219,7 @@ Backend::Backend(const omakit::SystemPaths &paths, FilePicker *picker, bool auto
     connect(m_picker, &FilePicker::cancelled, this, [this] { m_pendingExport = PendingExport::None; });
 
     refreshBackups();
+    refreshActionHistory();
 
     // Warm-load cached report manifest synchronously (milliseconds) so the window
     // displays populated data on frame 1 while the live background scan runs.
@@ -283,6 +309,16 @@ void Backend::setShowInactive(bool show) {
         return;
     m_showInactive = show;
     m_itemProxy.setShowInactive(show);
+    if (m_walkthroughActive)
+        rebuildWalkthroughEntries();
+    emit filterStateChanged();
+}
+
+void Backend::setShowIgnored(bool show) {
+    if (m_showIgnored == show)
+        return;
+    m_showIgnored = show;
+    m_itemProxy.setShowIgnored(show);
     if (m_walkthroughActive)
         rebuildWalkthroughEntries();
     emit filterStateChanged();
@@ -587,6 +623,10 @@ QVariantMap Backend::preflightSummary() {
         }
     }
 
+    const auto qSafety = omakit::LiveReconciler::buildQueueSafetySummary(
+        jobCount, elevatedCount, destructiveCount, backupPaths, cascadeRemovals, stockBaseHits, blockedByStockBase,
+        m_paths);
+
     return {
         {"jobCount", jobCount},
         {"elevatedCount", elevatedCount},
@@ -597,6 +637,7 @@ QVariantMap Backend::preflightSummary() {
         {"cascadeRemovals", cascadeRemovals},
         {"stockBaseHits", stockBaseHits},
         {"blockedByStockBase", blockedByStockBase},
+        {"safetySummary", safetySummaryToMap(qSafety)},
     };
 }
 
@@ -796,11 +837,13 @@ void Backend::resetFilters() {
     m_showPersonal = !m_importedMode;
     m_showMachineSpecific = !m_importedMode;
     m_showInactive = false;
+    m_showIgnored = false;
     m_categoryFilter.clear();
     m_statusFilter.clear();
     m_itemProxy.setSearchText({});
     m_itemProxy.setPortabilityFilters(m_showPortable, m_showPersonal, m_showMachineSpecific);
     m_itemProxy.setShowInactive(false);
+    m_itemProxy.setShowIgnored(false);
     m_itemProxy.setCategoryFilter({});
     m_itemProxy.setStatusFilter({});
     m_stackProxy.setSearchText({});
@@ -839,7 +882,32 @@ void Backend::copyToClipboard(const QString &text) {
 }
 
 void Backend::restoreBackup(const QString &backupId) {
+    QString itemId;
+    QString itemName;
+    for (const auto &v : m_recentBackups) {
+        const QVariantMap m = v.toMap();
+        if (m.value(QStringLiteral("backupId")).toString() == backupId) {
+            itemId = m.value(QStringLiteral("itemId")).toString();
+            itemName = m.value(QStringLiteral("itemName")).toString();
+            break;
+        }
+    }
+
+    const QDateTime start = QDateTime::currentDateTimeUtc();
     const auto res = m_backupManager.restoreBackup(backupId);
+    omakit::ActionHistoryEntry entry;
+    entry.timestamp = QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
+    entry.itemId = itemId;
+    entry.itemName = itemName.isEmpty() ? backupId : itemName;
+    entry.action = QStringLiteral("restore");
+    entry.success = res.ok;
+    entry.exitCode = res.ok ? 0 : 1;
+    entry.backupId = backupId;
+    entry.durationMs = start.msecsTo(QDateTime::currentDateTimeUtc());
+    entry.errorText = res.error;
+    m_stateStore.appendHistory(entry);
+    refreshActionHistory();
+
     if (res.ok) {
         setNoticeBanner(tr("Restored backup %1").arg(backupId));
         refreshBackups();
@@ -849,9 +917,57 @@ void Backend::restoreBackup(const QString &backupId) {
     }
 }
 
+QVariantMap Backend::previewBackupDiff(const QString &backupId) const {
+    const auto preview = m_backupManager.previewRestoreDiff(backupId);
+    QVariantList entries;
+    entries.reserve(preview.entries.size());
+    for (const auto &e : preview.entries) {
+        entries.append(QVariantMap{
+            {"path", e.path},
+            {"displayPath", e.displayPath},
+            {"status", e.status},
+            {"addedLines", e.addedLines},
+            {"removedLines", e.removedLines},
+            {"unifiedDiff", e.unifiedDiff},
+        });
+    }
+    return {
+        {"ok", preview.ok},
+        {"backupId", preview.backupId},
+        {"error", preview.error},
+        {"totalAdded", preview.totalAdded},
+        {"totalRemoved", preview.totalRemoved},
+        {"entries", entries},
+    };
+}
+
+bool Backend::deleteBackup(const QString &backupId) {
+    QString err;
+    if (!m_backupManager.deleteBackup(backupId, &err)) {
+        setErrorBanner(err);
+        return false;
+    }
+    refreshBackups();
+    rebuildSelectedDetail();
+    return true;
+}
+
+QVariantMap Backend::pruneBackups(int keepCount, int keepDays) {
+    const auto res = m_backupManager.pruneBackups(keepCount, keepDays);
+    refreshBackups();
+    rebuildSelectedDetail();
+    return {
+        {"removedCount", res.removedCount},
+        {"freedBytes", res.freedBytes},
+        {"removedIds", res.removedIds},
+    };
+}
+
 void Backend::refreshBackups() {
     m_recentBackups.clear();
-    for (const auto &rec : m_backupManager.listBackups()) {
+    qint64 totalBytes = 0;
+    for (const auto &rec : m_backupManager.listBackups(100)) {
+        totalBytes += rec.sizeBytes;
         m_recentBackups.append(QVariantMap{
             {"backupId", rec.backupId},
             {"itemId", rec.itemId},
@@ -859,9 +975,127 @@ void Backend::refreshBackups() {
             {"createdAt", rec.createdAt},
             {"backupDir", rec.backupDir},
             {"paths", rec.originalPaths},
+            {"sizeBytes", rec.sizeBytes},
         });
     }
+    m_backupsTotalBytes = totalBytes;
     emit backupsChanged();
+}
+
+void Backend::clearActionHistory() {
+    QString err;
+    if (!m_stateStore.clearHistory(&err)) {
+        setErrorBanner(err);
+        return;
+    }
+    refreshActionHistory();
+    rebuildActiveView();
+}
+
+void Backend::refreshActionHistory() {
+    m_actionHistory.clear();
+    for (const auto &e : m_stateStore.loadHistory(200)) {
+        m_actionHistory.append(QVariantMap{
+            {"timestamp", e.timestamp},
+            {"itemId", e.itemId},
+            {"itemName", e.itemName},
+            {"action", e.action},
+            {"success", e.success},
+            {"exitCode", e.exitCode},
+            {"backupId", e.backupId},
+            {"beforeStatus", e.beforeStatus},
+            {"afterStatus", e.afterStatus},
+            {"durationMs", e.durationMs},
+            {"errorText", e.errorText},
+        });
+    }
+    emit historyChanged();
+}
+
+void Backend::setItemNote(const QString &id, const QString &note) {
+    if (id.isEmpty())
+        return;
+    auto ov = m_overrides.value(id);
+    ov.note = note.trimmed();
+    if (ov.isEmpty())
+        m_overrides.remove(id);
+    else
+        m_overrides.insert(id, ov);
+    QString err;
+    if (!m_stateStore.saveOverrides(m_overrides, &err))
+        setErrorBanner(err);
+    rebuildActiveView();
+}
+
+void Backend::setItemPortabilityOverride(const QString &id, const QString &tier) {
+    if (id.isEmpty())
+        return;
+    const QString norm = tier.trimmed().toLower();
+    if (!norm.isEmpty() && norm != QLatin1String("portable") && norm != QLatin1String("personal")
+        && norm != QLatin1String("machine-specific")) {
+        return;
+    }
+    auto ov = m_overrides.value(id);
+    ov.portability = norm;
+    if (ov.isEmpty())
+        m_overrides.remove(id);
+    else
+        m_overrides.insert(id, ov);
+    QString err;
+    if (!m_stateStore.saveOverrides(m_overrides, &err))
+        setErrorBanner(err);
+    rebuildActiveView();
+}
+
+void Backend::setItemIgnored(const QString &id, bool ignored) {
+    if (id.isEmpty())
+        return;
+    auto ov = m_overrides.value(id);
+    ov.ignored = ignored;
+    if (ov.isEmpty())
+        m_overrides.remove(id);
+    else
+        m_overrides.insert(id, ov);
+    QString err;
+    if (!m_stateStore.saveOverrides(m_overrides, &err))
+        setErrorBanner(err);
+    rebuildActiveView();
+}
+
+void Backend::setWindowWidth(int w) {
+    const int clamped = qBound(760, w, 4096);
+    if (m_windowWidth == clamped)
+        return;
+    m_windowWidth = clamped;
+    saveLayoutPreferences();
+    emit layoutChanged();
+}
+
+void Backend::setWindowHeight(int h) {
+    const int clamped = qBound(520, h, 2400);
+    if (m_windowHeight == clamped)
+        return;
+    m_windowHeight = clamped;
+    saveLayoutPreferences();
+    emit layoutChanged();
+}
+
+void Backend::setSidebarWidth(int w) {
+    const int clamped = qBound(260, w, 640);
+    if (m_sidebarWidth == clamped)
+        return;
+    m_sidebarWidth = clamped;
+    saveLayoutPreferences();
+    emit layoutChanged();
+}
+
+void Backend::setQueueDrawerHeight(int h) {
+    const int clamped = qBound(140, h, 600);
+    if (m_queueDrawerHeight == clamped)
+        return;
+    m_queueDrawerHeight = clamped;
+    saveLayoutPreferences();
+    emit layoutChanged();
 }
 
 void Backend::dismissErrorBanner() {
@@ -935,6 +1169,14 @@ void Backend::rebuildActiveView() {
         m_activeDoc = omakit::LiveReconciler::reconcile(sourceDoc, m_liveSnapshot, m_paths, !m_importedMode);
     }
 
+    // Apply user curation overrides (notes, portability, ignore) & action ledger enrichment.
+    omakit::StateStore::applyOverrides(m_activeDoc, m_overrides);
+    omakit::StateStore::enrichWithHistory(m_activeDoc, m_stateStore.latestHistoryByItemId());
+    for (auto &it : m_activeDoc.items) {
+        if (it.plainSummary.isEmpty())
+            it.plainSummary = omakit::LiveReconciler::buildPlainSummary(it, !m_importedMode);
+    }
+
     m_itemModel.setItems(m_activeDoc.items);
     m_stackModel.setStacks(m_activeDoc.stacks);
     rebuildCountsAndCategories();
@@ -972,6 +1214,7 @@ void Backend::rebuildActiveView() {
 void Backend::rebuildCountsAndCategories() {
     m_portableCount = m_personalCount = m_machineSpecificCount = 0;
     m_missingCount = m_installedCount = m_differsCount = m_removedStockCount = m_manualCount = 0;
+    m_ignoredCount = 0;
     int changedToday = 0;
     int changedThisWeek = 0;
     int changedThisMonth = 0;
@@ -997,6 +1240,8 @@ void Backend::rebuildCountsAndCategories() {
         case omakit::LiveStatus::Unknown: break;
         }
         catCounts[it.category] += 1;
+        if (it.ignored)
+            ++m_ignoredCount;
         if (omakit::hasHighRiskWarning(it))
             ++highRisk;
 
@@ -1054,6 +1299,7 @@ void Backend::rebuildCountsAndCategories() {
         {"differsCount", m_differsCount},
         {"removedStockCount", m_removedStockCount},
         {"manualCount", m_manualCount},
+        {"ignoredCount", m_ignoredCount},
         {"highRiskCount", highRisk},
         {"byCategory", byCategoryMap},
     };
@@ -1126,6 +1372,8 @@ void Backend::rebuildWalkthroughEntries() {
         if (!matchesPortabilityFilter(it.portability, m_showPortable, m_showPersonal, m_showMachineSpecific))
             continue;
         if (!m_showInactive && !it.active)
+            continue;
+        if (!m_showIgnored && it.ignored)
             continue;
         if (m_walkthroughSkipMatching && itemMatchesTargetInMode(it, m_importedMode))
             continue;
@@ -1215,11 +1463,66 @@ void Backend::syncQueueSelectionStates() {
 }
 
 QString Backend::preferencesFilePath() const {
-    if (!m_paths.backupDir.isEmpty())
-        return QFileInfo(m_paths.backupDir).absolutePath() + QStringLiteral("/preferences.ini");
-    if (!m_paths.stateDir.isEmpty())
-        return m_paths.stateDir + QStringLiteral("/preferences.ini");
-    return m_paths.homeDir + QStringLiteral("/.local/state/omakit/preferences.ini");
+    return m_paths.preferencesPath();
+}
+
+void Backend::loadLayoutPreferences() {
+    const QSettings prefs(preferencesFilePath(), QSettings::IniFormat);
+    m_windowWidth = qBound(760, prefs.value(QStringLiteral("layout/windowWidth"), 1200).toInt(), 4096);
+    m_windowHeight = qBound(520, prefs.value(QStringLiteral("layout/windowHeight"), 780).toInt(), 2400);
+    m_sidebarWidth = qBound(260, prefs.value(QStringLiteral("layout/sidebarWidth"), 360).toInt(), 640);
+    m_queueDrawerHeight = qBound(140, prefs.value(QStringLiteral("layout/queueDrawerHeight"), 240).toInt(), 600);
+}
+
+void Backend::saveLayoutPreferences() const {
+    const QString path = preferencesFilePath();
+    QDir().mkpath(QFileInfo(path).absolutePath());
+    QSettings prefs(path, QSettings::IniFormat);
+    prefs.setValue(QStringLiteral("layout/windowWidth"), m_windowWidth);
+    prefs.setValue(QStringLiteral("layout/windowHeight"), m_windowHeight);
+    prefs.setValue(QStringLiteral("layout/sidebarWidth"), m_sidebarWidth);
+    prefs.setValue(QStringLiteral("layout/queueDrawerHeight"), m_queueDrawerHeight);
+    prefs.sync();
+}
+
+void Backend::recordJobHistory(const QString &jobId, omakit::JobStatus status) {
+    if (status != omakit::JobStatus::Succeeded && status != omakit::JobStatus::Failed)
+        return;
+    for (const auto &job : m_queue.jobs()) {
+        if (job.jobId != jobId)
+            continue;
+        if (job.step.manual)
+            return;
+        omakit::ActionHistoryEntry e;
+        e.timestamp = job.finishedAt.isValid() ? job.finishedAt.toUTC().toString(Qt::ISODateWithMs)
+                                               : QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
+        e.itemId = job.step.itemId;
+        e.itemName = job.step.label;
+        e.action = omakit::actionKindToString(job.step.action);
+        e.success = (status == omakit::JobStatus::Succeeded);
+        e.exitCode = job.exitCode;
+        e.backupId = job.backupId;
+        e.beforeStatus = m_jobBeforeStatus.take(jobId);
+        e.afterStatus = e.success ? QStringLiteral("applied") : QStringLiteral("failed");
+        if (job.startedAt.isValid() && job.finishedAt.isValid())
+            e.durationMs = job.startedAt.msecsTo(job.finishedAt);
+        e.errorText = job.errorText;
+        m_stateStore.appendHistory(e);
+        refreshActionHistory();
+        return;
+    }
+}
+
+QVariantList Backend::backupsForItem(const QString &itemId) const {
+    QVariantList out;
+    if (itemId.isEmpty())
+        return out;
+    for (const auto &v : m_recentBackups) {
+        const QVariantMap m = v.toMap();
+        if (m.value(QStringLiteral("itemId")).toString() == itemId)
+            out.append(m);
+    }
+    return out;
 }
 
 void Backend::loadSortPreferences() {
@@ -1384,6 +1687,11 @@ QVariantMap Backend::buildItemDetailMap(const omakit::CustomizationItem &item) c
     const bool primaryIsInstall = (primary == omakit::ActionKind::Install || primary == omakit::ActionKind::RestoreStock);
     const QStringList &mergedWarnings = primaryIsInstall ? installWarnings : uninstallWarnings;
 
+    omakit::ActionPlan primaryPlan = primaryIsInstall ? installPlan : uninstallPlan;
+    primaryPlan.cascadeRemovals = cascadeRemovals;
+    primaryPlan.blockedByStockBase = blockedByStockBase;
+    const auto safety = omakit::LiveReconciler::buildSafetySummary(item, primary, primaryPlan, m_paths);
+
     QStringList backupPaths = item.backupPaths;
     for (const QString &bp : uninstallPlan.backupPaths)
         if (!backupPaths.contains(bp))
@@ -1456,7 +1764,22 @@ QVariantMap Backend::buildItemDetailMap(const omakit::CustomizationItem &item) c
         {"localModifications", item.localModifications},
         {"diffStockPath", item.configDiff.stockPath},
         {"diffText", item.configDiff.unifiedDiff},
+        {"liveDiffText", item.configDiff.liveUnifiedDiff},
+        {"diffAddedLines", item.configDiff.addedLines},
+        {"diffRemovedLines", item.configDiff.removedLines},
+        {"liveDiffAddedLines", item.configDiff.liveAddedLines},
+        {"liveDiffRemovedLines", item.configDiff.liveRemovedLines},
         {"configContent", item.configDiff.content},
+        {"plainSummary", item.plainSummary},
+        {"safetySummary", safetySummaryToMap(safety)},
+        {"userNote", item.userNote},
+        {"ignored", item.ignored},
+        {"portabilityOverride", item.portabilityOverride},
+        {"originalPortability", omakit::portabilityToString(item.originalPortability)},
+        {"lastAppliedAt", omakit::formatIsoTimestamp(item.lastAppliedAt)},
+        {"lastAppliedAction", item.lastAppliedAction},
+        {"lastBackupId", item.lastBackupId},
+        {"itemBackups", backupsForItem(item.id)},
         {"stackIds", item.stackIds},
         {"members", QVariantList{}},
         {"queued", queued},
@@ -1523,9 +1846,19 @@ QVariantMap Backend::buildStackDetailMap(const omakit::CompositeStack &stack) co
             uninstallWarnings << w;
 
     const omakit::ActionKind primary = defaultActionForStack(stack);
-    const QStringList &warnings =
-        (primary == omakit::ActionKind::Install || primary == omakit::ActionKind::RestoreStock) ? installWarnings
-                                                                                                : uninstallWarnings;
+    const bool primaryIsInstall = (primary == omakit::ActionKind::Install || primary == omakit::ActionKind::RestoreStock);
+    const QStringList &warnings = primaryIsInstall ? installWarnings : uninstallWarnings;
+    const auto &primaryStackPlan = primaryIsInstall ? installPlan : uninstallPlan;
+    const QString stackPlainSummary =
+        stack.totalMemberCount > 0
+            ? QStringLiteral("%1 of %2 stack members match on this machine")
+                  .arg(stack.installedMemberCount)
+                  .arg(stack.totalMemberCount)
+            : stack.summary;
+    const auto stackSafety = omakit::LiveReconciler::buildQueueSafetySummary(
+        primaryStackPlan.steps.size(), primaryStackPlan.elevatedStepCount, primaryStackPlan.destructiveStepCount,
+        primaryStackPlan.backupPaths, primaryStackPlan.cascadeRemovals, {}, primaryStackPlan.blockedByStockBase,
+        m_paths);
 
     return {
         {"id", stack.id},
@@ -1550,6 +1883,8 @@ QVariantMap Backend::buildStackDetailMap(const omakit::CompositeStack &stack) co
         {"uninstallRequiresElevation", uninstallPlan.elevatedStepCount > 0},
         {"uninstallCommands", uninstallCmds},
         {"primaryAction", omakit::actionKindToString(primary)},
+        {"plainSummary", stackPlainSummary},
+        {"safetySummary", safetySummaryToMap(stackSafety)},
         {"warnings", warnings},
         {"installWarnings", installWarnings},
         {"uninstallWarnings", uninstallWarnings},

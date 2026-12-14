@@ -231,7 +231,16 @@ QVariant ExecutionQueue::data(const QModelIndex &index, int role) const {
     case ExitCodeRole: return job.exitCode;
     case ErrorTextRole: return job.errorText;
     case BackupDirRole: return job.backupDir;
+    case BackupIdRole: return job.backupId;
     case LogRole: return job.log;
+    case StartedAtRole: return formatIsoTimestamp(job.startedAt);
+    case FinishedAtRole: return formatIsoTimestamp(job.finishedAt);
+    case DurationMsRole:
+        return (job.startedAt.isValid() && job.finishedAt.isValid())
+                   ? job.startedAt.msecsTo(job.finishedAt)
+                   : (job.startedAt.isValid() && job.status == JobStatus::Running
+                          ? job.startedAt.msecsTo(QDateTime::currentDateTimeUtc())
+                          : qint64(0));
     }
     return {};
 }
@@ -253,7 +262,11 @@ QHash<int, QByteArray> ExecutionQueue::roleNames() const {
         {ExitCodeRole, "exitCode"},
         {ErrorTextRole, "errorText"},
         {BackupDirRole, "backupDir"},
+        {BackupIdRole, "backupId"},
         {LogRole, "log"},
+        {StartedAtRole, "startedAt"},
+        {FinishedAtRole, "finishedAt"},
+        {DurationMsRole, "durationMs"},
     };
 }
 
@@ -717,7 +730,8 @@ void ExecutionQueue::finishActiveJob(JobStatus status, int exitCode, const QStri
         affected.append(job.step.itemId);
 
     const QModelIndex modelIdx = index(completedIdx);
-    emit dataChanged(modelIdx, modelIdx, {StatusRole, ExitCodeRole, ErrorTextRole});
+    emit dataChanged(modelIdx, modelIdx,
+                     {StatusRole, ExitCodeRole, ErrorTextRole, FinishedAtRole, DurationMsRole, BackupIdRole});
 
     m_activeIndex = -1;
     emit summaryChanged();

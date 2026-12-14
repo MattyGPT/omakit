@@ -81,6 +81,17 @@ public:
         ManifestIndexRole,
         SectionGroupRole,
         SectionGroupKeyRole,
+        PlainSummaryRole,
+        UserNoteRole,
+        IgnoredRole,
+        PortabilityOverrideRole,
+        LastAppliedAtRole,
+        LastAppliedActionRole,
+        LastBackupIdRole,
+        DiffAddedLinesRole,
+        DiffRemovedLinesRole,
+        LiveDiffAddedLinesRole,
+        LiveDiffRemovedLinesRole,
     };
     Q_ENUM(Roles)
 
@@ -119,6 +130,7 @@ public:
     void setSearchText(const QString &text);
     void setPortabilityFilters(bool portable, bool personal, bool machineSpecific);
     void setShowInactive(bool show);
+    void setShowIgnored(bool show);
     void setCategoryFilter(const QString &category);
     void setStatusFilter(const QString &status);
     void setStackFilter(const QString &stackId);
@@ -148,6 +160,7 @@ private:
     bool m_showPersonal = true;
     bool m_showMachineSpecific = true;
     bool m_showInactive = false;
+    bool m_showIgnored = false;
     QString m_category;
     QString m_status;
     QString m_stackId;

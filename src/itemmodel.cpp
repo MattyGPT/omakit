@@ -402,6 +402,17 @@ QVariant ItemListModel::data(const QModelIndex &index, int role) const {
     case ManifestIndexRole: return item.manifestIndex;
     case SectionGroupRole: return QString();
     case SectionGroupKeyRole: return QString();
+    case PlainSummaryRole: return item.plainSummary;
+    case UserNoteRole: return item.userNote;
+    case IgnoredRole: return item.ignored;
+    case PortabilityOverrideRole: return item.portabilityOverride;
+    case LastAppliedAtRole: return formatIsoTimestamp(item.lastAppliedAt);
+    case LastAppliedActionRole: return item.lastAppliedAction;
+    case LastBackupIdRole: return item.lastBackupId;
+    case DiffAddedLinesRole: return item.configDiff.addedLines;
+    case DiffRemovedLinesRole: return item.configDiff.removedLines;
+    case LiveDiffAddedLinesRole: return item.configDiff.liveAddedLines;
+    case LiveDiffRemovedLinesRole: return item.configDiff.liveRemovedLines;
     }
     return {};
 }
@@ -452,6 +463,17 @@ QHash<int, QByteArray> ItemListModel::roleNames() const {
         {ManifestIndexRole, "manifestIndex"},
         {SectionGroupRole, "sectionGroup"},
         {SectionGroupKeyRole, "sectionGroupKey"},
+        {PlainSummaryRole, "plainSummary"},
+        {UserNoteRole, "userNote"},
+        {IgnoredRole, "ignored"},
+        {PortabilityOverrideRole, "portabilityOverride"},
+        {LastAppliedAtRole, "lastAppliedAt"},
+        {LastAppliedActionRole, "lastAppliedAction"},
+        {LastBackupIdRole, "lastBackupId"},
+        {DiffAddedLinesRole, "diffAddedLines"},
+        {DiffRemovedLinesRole, "diffRemovedLines"},
+        {LiveDiffAddedLinesRole, "liveDiffAddedLines"},
+        {LiveDiffRemovedLinesRole, "liveDiffRemovedLines"},
     };
 }
 
@@ -560,6 +582,16 @@ void ItemFilterProxyModel::setShowInactive(bool show) {
     emit filterChanged();
 }
 
+void ItemFilterProxyModel::setShowIgnored(bool show) {
+    if (m_showIgnored == show)
+        return;
+    beginFilterChange();
+    m_showIgnored = show;
+    endFilterChange(QSortFilterProxyModel::Direction::Rows);
+    rebuildSectionCounts();
+    emit filterChanged();
+}
+
 void ItemFilterProxyModel::setCategoryFilter(const QString &category) {
     if (m_category == category)
         return;
@@ -655,6 +687,9 @@ bool ItemFilterProxyModel::filterAcceptsRow(int sourceRow, const QModelIndex &so
     if (!m_showInactive && !item.active)
         return false;
 
+    if (!m_showIgnored && item.ignored)
+        return false;
+
     if (!m_category.isEmpty() && item.category != m_category)
         return false;
 
@@ -683,6 +718,7 @@ bool ItemFilterProxyModel::filterAcceptsRow(int sourceRow, const QModelIndex &so
                                  || contains(item.source.version) || contains(item.source.stock)
                                  || contains(item.source.current) || contains(item.liveDetail)
                                  || contains(item.reinstall.notes) || contains(item.uninstall.notes)
+                                 || contains(item.userNote) || contains(item.plainSummary)
                                  || contains(group) || listContains(item.paths, term)
                                  || listContains(item.reinstall.commands, term)
                                  || listContains(item.uninstall.commands, term)

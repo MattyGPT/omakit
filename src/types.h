@@ -5,6 +5,7 @@
 
 #include <QDateTime>
 #include <QDir>
+#include <QFileInfo>
 #include <QHash>
 #include <QJsonObject>
 #include <QList>
@@ -245,6 +246,7 @@ struct SystemPaths {
     QString homeDir;
     QString omarchyShareDir = QStringLiteral("/usr/share/omarchy");
     QString etcDir = QStringLiteral("/etc");
+    QString configDir;
     QString stateDir;
     QString backupDir;
     QString defaultReportManifest;
@@ -270,7 +272,10 @@ struct SystemPaths {
     static SystemPaths systemDefaults(const QString &selfPath = {}) {
         SystemPaths p;
         p.homeDir = QDir::homePath();
-        p.stateDir = p.homeDir + QStringLiteral("/.local/state/omakit");
+        const QString envConfig = qEnvironmentVariable("OMAKIT_CONFIG_DIR").trimmed();
+        const QString envState = qEnvironmentVariable("OMAKIT_STATE_DIR").trimmed();
+        p.configDir = envConfig.isEmpty() ? (p.homeDir + QStringLiteral("/.config/omakit")) : envConfig;
+        p.stateDir = envState.isEmpty() ? (p.homeDir + QStringLiteral("/.local/state/omakit")) : envState;
         p.backupDir = p.stateDir + QStringLiteral("/backups");
         p.defaultReportManifest = p.homeDir + QStringLiteral("/Documents/Omarchy-System-Report/omarchy-customization-manifest.json");
         p.annotationsPath = p.homeDir + QStringLiteral("/.config/omarchy-system-report/annotations.json");
@@ -278,6 +283,27 @@ struct SystemPaths {
         p.selfBinaryPath = selfPath;
         return p;
     }
+
+    QString resolvedStateDir() const {
+        if (!backupDir.isEmpty())
+            return QFileInfo(backupDir).absolutePath();
+        if (!stateDir.isEmpty())
+            return stateDir;
+        return homeDir + QStringLiteral("/.local/state/omakit");
+    }
+
+    QString resolvedConfigDir() const {
+        if (!configDir.isEmpty() && (homeDir.isEmpty() || configDir != (QDir::homePath() + QStringLiteral("/.config/omakit"))
+                                     || homeDir == QDir::homePath())) {
+            return configDir;
+        }
+        return homeDir + QStringLiteral("/.config/omakit");
+    }
+
+    QString historyPath() const { return resolvedStateDir() + QStringLiteral("/history.jsonl"); }
+    QString scanIndexPath() const { return resolvedStateDir() + QStringLiteral("/scan-index.json"); }
+    QString preferencesPath() const { return resolvedStateDir() + QStringLiteral("/preferences.ini"); }
+    QString overridesPath() const { return resolvedConfigDir() + QStringLiteral("/overrides.json"); }
 
     QString expandHome(const QString &path) const {
         if (path == QLatin1String("~"))
@@ -345,6 +371,12 @@ struct ConfigDiffInfo {
     QString unifiedDiff;
     QString sha256;
     QString content;
+    // 3-way diff: live local file vs imported manifest target
+    QString liveUnifiedDiff;
+    int addedLines = 0;
+    int removedLines = 0;
+    int liveAddedLines = 0;
+    int liveRemovedLines = 0;
 };
 
 struct CustomizationItem {
@@ -383,6 +415,16 @@ struct CustomizationItem {
     QDateTime manifestUpdatedAt;     // UTC: when last updated in the manifest
     QDateTime upstreamCommitAt;      // UTC: upstream git HEAD commit timestamp (plugins/themes)
     QString driftDirection;          // machine_newer | manifest_newer | in_sync | only_machine | only_manifest | ""
+
+    // Phase 2 clarity, local action ledger & user curation
+    QString plainSummary;            // 1-line human-readable summary
+    QDateTime lastAppliedAt;         // UTC: last time omakit acted on this item locally
+    QString lastAppliedAction;       // install | uninstall | disable | restore_stock | restore
+    QString lastBackupId;            // most recent backup snapshot ID for this item
+    QString userNote;                // user-authored "why I changed this" note
+    bool ignored = false;            // muted intentional machine-local deviation
+    QString portabilityOverride;     // "" | portable | personal | machine-specific
+    Portability originalPortability = Portability::Portable;
 };
 
 inline bool hasHighRiskWarning(const CustomizationItem &item) {
@@ -535,6 +577,56 @@ struct BackupRecord {
     QString backupDir;
     QStringList originalPaths;
     QHash<QString, QString> storedRelativePaths; // originalPath -> relative path inside backupDir
+    qint64 sizeBytes = 0;
+};
+
+struct BackupDiffEntry {
+    QString path;
+    QString displayPath;
+    QString status; // modified | missing | identical | binary
+    int addedLines = 0;
+    int removedLines = 0;
+    QString unifiedDiff;
+};
+
+struct BackupDiffPreview {
+    bool ok = false;
+    QString backupId;
+    QString error;
+    QList<BackupDiffEntry> entries;
+    int totalAdded = 0;
+    int totalRemoved = 0;
+};
+
+struct ActionHistoryEntry {
+    QString timestamp; // ISO-8601 UTC
+    QString itemId;
+    QString itemName;
+    QString action;
+    bool success = false;
+    int exitCode = 0;
+    QString backupId;
+    QString beforeStatus;
+    QString afterStatus;
+    qint64 durationMs = 0;
+    QString errorText;
+};
+
+struct SafetySummary {
+    QString impactText;
+    QString reversibilityText;
+    bool requiresRoot = false;
+    bool willCreateBackup = false;
+    bool isDestructive = false;
+    bool blocked = false;
+};
+
+struct ItemOverride {
+    QString note;
+    QString portability; // "" | portable | personal | machine-specific
+    bool ignored = false;
+
+    bool isEmpty() const { return note.trimmed().isEmpty() && portability.trimmed().isEmpty() && !ignored; }
 };
 
 } // namespace omakit

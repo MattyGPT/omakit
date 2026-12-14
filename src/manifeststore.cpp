@@ -276,6 +276,8 @@ QJsonObject serializeItemObject(const CustomizationItem &it, bool forSemanticHas
             obj.insert(QStringLiteral("details"), QJsonObject::fromVariantMap(detailsCopy));
     }
     if (!forSemanticHash) {
+        if (!it.userNote.trimmed().isEmpty())
+            obj.insert(QStringLiteral("user_note"), it.userNote);
         const QJsonObject ts = serializeTimestamps(it);
         if (!ts.isEmpty())
             obj.insert(QStringLiteral("timestamps"), ts);
@@ -442,6 +444,8 @@ ManifestStore::LoadResult ManifestStore::parseJson(const QByteArray &jsonBytes, 
             it.configDiff = parseConfigDiff(io.value(QStringLiteral("config_diff")).toObject());
         if (io.value(QStringLiteral("details")).isObject())
             it.details = io.value(QStringLiteral("details")).toObject().toVariantMap();
+        it.userNote = io.value(QStringLiteral("user_note")).toString();
+        it.originalPortability = it.portability;
 
         if (io.value(QStringLiteral("timestamps")).isObject()) {
             const QJsonObject ts = io.value(QStringLiteral("timestamps")).toObject();

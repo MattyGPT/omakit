@@ -911,6 +911,96 @@ private slots:
             QVERIFY(!backend2.groupingEnabled());
         }
     }
+
+    void phase2CurationHistoryBackupDiffAndLayoutPersistence() {
+        QTemporaryDir dir;
+        omakit::SystemPaths paths = omakit::SystemPaths::systemDefaults();
+        paths.homeDir = dir.path() + "/home";
+        paths.stateDir = dir.path() + "/state";
+        paths.backupDir = paths.stateDir + "/backups";
+        paths.configDir = dir.path() + "/config";
+        QDir().mkpath(paths.homeDir + "/.config/hypr");
+
+        const QString cfgFile = paths.homeDir + "/.config/hypr/bindings.lua";
+        QVERIFY(write(cfgFile, "bind = SUPER, O, exec, omakit\n"));
+
+        omakit::BackupManager bmgr(paths);
+        const auto snapRes = bmgr.createBackup("config:hypr/bindings.lua", "bindings.lua", {cfgFile});
+        QVERIFY(snapRes.ok);
+        QVERIFY(write(cfgFile, "bind = SUPER, O, exec, changed\n"));
+
+        auto makeSnap = [&]() {
+            omakit::ScanSnapshot snap;
+            snap.manifest.machine.hostname = "CurateBox";
+            omakit::CustomizationItem cfg;
+            cfg.id = "config:hypr/bindings.lua";
+            cfg.category = "configs";
+            cfg.subcategory = "hypr";
+            cfg.name = "hypr: bindings.lua";
+            cfg.portability = omakit::Portability::Portable;
+            cfg.liveStatus = omakit::LiveStatus::Installed;
+            cfg.paths = {"~/.config/hypr/bindings.lua"};
+            cfg.uninstall.supported = true;
+            cfg.uninstall.commands = {"omarchy refresh config hypr/bindings.lua"};
+            snap.manifest.items = {cfg};
+            return snap;
+        };
+
+        FakeFilePicker picker;
+        {
+            Backend backend(paths, &picker, false);
+            backend.loadSnapshotForTesting(makeSnap());
+
+            QCOMPARE(backend.visibleItemCount(), 1);
+            QVERIFY(backend.backupsTotalBytes() > 0);
+
+            // Backup diff preview + itemBackups + plainSummary + safetySummary
+            const QVariantMap detail = backend.selectedDetail();
+            QVERIFY(!detail.value("plainSummary").toString().isEmpty());
+            QVERIFY(!detail.value("safetySummary").toMap().value("impactText").toString().isEmpty());
+            QCOMPARE(detail.value("itemBackups").toList().size(), 1);
+
+            const QVariantMap bdiff = backend.previewBackupDiff(snapRes.record.backupId);
+            QVERIFY(bdiff.value("ok").toBool());
+            QCOMPARE(bdiff.value("entries").toList().size(), 1);
+
+            // User curation: note, portability override, ignore toggle
+            backend.setItemNote("config:hypr/bindings.lua", "Custom launcher bind");
+            backend.setItemPortabilityOverride("config:hypr/bindings.lua", "personal");
+            QCOMPARE(backend.selectedDetail().value("userNote").toString(), QString("Custom launcher bind"));
+            QCOMPARE(backend.selectedDetail().value("portability").toString(), QString("personal"));
+            QCOMPARE(backend.selectedDetail().value("portabilityOverride").toString(), QString("personal"));
+            QCOMPARE(backend.selectedDetail().value("originalPortability").toString(), QString("portable"));
+
+            backend.setItemIgnored("config:hypr/bindings.lua", true);
+            QCOMPARE(backend.ignoredCount(), 1);
+            QCOMPARE(backend.visibleItemCount(), 0); // hidden by default
+            backend.setShowIgnored(true);
+            QCOMPARE(backend.visibleItemCount(), 1);
+
+            // Layout geometry persistence
+            backend.setWindowWidth(1440);
+            backend.setWindowHeight(900);
+            backend.setSidebarWidth(410);
+            backend.setQueueDrawerHeight(300);
+        }
+
+        // Reload in fresh Backend instance -> overrides & layout persisted cleanly!
+        {
+            Backend backend2(paths, &picker, false);
+            QCOMPARE(backend2.windowWidth(), 1440);
+            QCOMPARE(backend2.windowHeight(), 900);
+            QCOMPARE(backend2.sidebarWidth(), 410);
+            QCOMPARE(backend2.queueDrawerHeight(), 300);
+
+            backend2.loadSnapshotForTesting(makeSnap());
+            QCOMPARE(backend2.ignoredCount(), 1);
+            QCOMPARE(backend2.visibleItemCount(), 0);
+            backend2.setShowIgnored(true);
+            QCOMPARE(backend2.selectedDetail().value("userNote").toString(), QString("Custom launcher bind"));
+            QCOMPARE(backend2.selectedDetail().value("portability").toString(), QString("personal"));
+        }
+    }
 };
 
 QTEST_MAIN(OmakitTests)

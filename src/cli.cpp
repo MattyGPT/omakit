@@ -1,10 +1,12 @@
 #include "cli.h"
 
 #include "actionplanner.h"
+#include "backupmanager.h"
 #include "itemmodel.h"
 #include "livereconciler.h"
 #include "manifeststore.h"
 #include "skill_text.h"
+#include "statestore.h"
 #include "systemscanner.h"
 
 #include <QCoreApplication>
@@ -26,9 +28,13 @@ void printUsage(QTextStream &out) {
         << "  omakit [open] [--search <query>] [manifest.json]\n"
         << "  omakit scan [--json] [--output <file>] [--portability portable|machine-specific|personal|all]\n"
         << "              [--category <cat>] [--status <status>] [--sort <mode>] [--reverse] [--group <mode>]\n"
-        << "  omakit diff <manifest.json> [--json] [--portability ...] [--category <cat>] [--status <status>]\n"
-        << "              [--sort <mode>] [--reverse] [--group <mode>]\n"
+        << "  omakit diff <manifest.json> [--json] [--check] [--portability ...] [--category <cat>]\n"
+        << "              [--status <status>] [--sort <mode>] [--reverse] [--group <mode>]\n"
+        << "  omakit show <id> [--manifest <file>] [--json]\n"
         << "  omakit plan <install|uninstall|disable|restore_stock> <id...> [--manifest <file>] [--json]\n"
+        << "  omakit history [--limit <N>] [--json]\n"
+        << "  omakit backups [--json] [--prune --keep <N> [--days <D>]]\n"
+        << "  omakit restore <backup-id> [--diff] [--yes] [--json]\n"
         << "  omakit skill install\n"
         << "  omakit --version | --help\n\n"
         << "Sort modes: machine_modified, machine_added, manifest_updated, manifest_order, status, category, name, risk, source\n"
@@ -136,6 +142,9 @@ int cmdScan(const QStringList &args, const SystemPaths &paths) {
 
     ScanSnapshot snap = SystemScanner::scanNow(paths);
     ManifestDocument doc = LiveReconciler::reconcile(snap.manifest, snap, paths, true);
+    const StateStore stateStore(paths);
+    StateStore::applyOverrides(doc, stateStore.loadOverrides());
+    StateStore::enrichWithHistory(doc, stateStore.latestHistoryByItemId());
 
     if (portabilityFilter != QLatin1String("all") || !categoryFilter.isEmpty() || !statusFilter.isEmpty()) {
         QList<CustomizationItem> filteredItems;
@@ -211,6 +220,7 @@ int cmdDiff(const QStringList &args, const SystemPaths &paths) {
     QTextStream err(stderr);
 
     bool jsonMode = false;
+    bool checkMode = false;
     QString manifestPath;
     QString portabilityFilter = QStringLiteral("all");
     QString categoryFilter;
@@ -223,6 +233,8 @@ int cmdDiff(const QStringList &args, const SystemPaths &paths) {
         const QString &a = args.at(i);
         if (a == QLatin1String("--json")) {
             jsonMode = true;
+        } else if (a == QLatin1String("--check")) {
+            checkMode = true;
         } else if (a == QLatin1String("--portability") && i + 1 < args.size()) {
             portabilityFilter = args.at(++i);
         } else if (a == QLatin1String("--category") && i + 1 < args.size()) {
@@ -263,7 +275,10 @@ int cmdDiff(const QStringList &args, const SystemPaths &paths) {
     }
 
     const ScanSnapshot live = SystemScanner::scanNow(paths);
-    const ManifestDocument reconciled = LiveReconciler::reconcile(loaded.document, live, paths, false);
+    ManifestDocument reconciled = LiveReconciler::reconcile(loaded.document, live, paths, false);
+    const StateStore stateStore(paths);
+    StateStore::applyOverrides(reconciled, stateStore.loadOverrides());
+    StateStore::enrichWithHistory(reconciled, stateStore.latestHistoryByItemId());
 
     QList<CustomizationItem> filteredItems;
     for (const auto &it : reconciled.items) {
@@ -307,9 +322,16 @@ int cmdDiff(const QStringList &args, const SystemPaths &paths) {
             {"portability", portabilityToString(it.portability)},
             {"live_status", st},
             {"live_detail", it.liveDetail},
+            {"plain_summary", it.plainSummary},
             {"install_supported", it.reinstall.supported},
             {"uninstall_supported", it.uninstall.supported},
             {"drift_direction", it.driftDirection},
+            {"user_note", it.userNote},
+            {"ignored", it.ignored},
+            {"diff_added_lines", it.configDiff.addedLines},
+            {"diff_removed_lines", it.configDiff.removedLines},
+            {"live_diff_added_lines", it.configDiff.liveAddedLines},
+            {"live_diff_removed_lines", it.configDiff.liveRemovedLines},
             {"machine_created_at", formatIsoTimestamp(it.machineCreatedAt)},
             {"machine_modified_at", formatIsoTimestamp(it.machineModifiedAt)},
             {"machine_timestamp_source", it.machineTimestampSource},
@@ -336,6 +358,11 @@ int cmdDiff(const QStringList &args, const SystemPaths &paths) {
         });
     }
 
+    const int driftCount = statusCounts.value(QStringLiteral("not_installed"))
+                         + statusCounts.value(QStringLiteral("differs"))
+                         + statusCounts.value(QStringLiteral("unknown"));
+    const int exitCode = (checkMode && driftCount > 0) ? 2 : 0;
+
     if (jsonMode) {
         QJsonObject countsObj;
         for (const QString &key :
@@ -347,6 +374,7 @@ int cmdDiff(const QStringList &args, const SystemPaths &paths) {
             {"source_host", reconciled.machine.hostname},
             {"target_host", live.manifest.machine.hostname},
             {"total_items", filteredItems.size()},
+            {"drift_detected", driftCount > 0},
             {"sort_mode", sortModeToString(sortMode)},
             {"sort_descending", descending},
             {"counts", countsObj},
@@ -354,7 +382,7 @@ int cmdDiff(const QStringList &args, const SystemPaths &paths) {
             {"items", itemArray},
         };
         out << QString::fromUtf8(QJsonDocument(payload).toJson(QJsonDocument::Indented));
-        return 0;
+        return exitCode;
     }
 
     out << "Diff: " << reconciled.machine.hostname << " -> " << live.manifest.machine.hostname << " ("
@@ -378,6 +406,419 @@ int cmdDiff(const QStringList &args, const SystemPaths &paths) {
             out << " [" << it.driftDirection << "]";
         out << "\n";
     }
+    return exitCode;
+}
+
+int cmdShow(const QStringList &args, const SystemPaths &paths) {
+    QTextStream out(stdout);
+    QTextStream err(stderr);
+
+    bool jsonMode = false;
+    QString manifestPath;
+    QString targetId;
+
+    for (int i = 0; i < args.size(); ++i) {
+        const QString &a = args.at(i);
+        if (a == QLatin1String("--json")) {
+            jsonMode = true;
+        } else if (a == QLatin1String("--manifest") && i + 1 < args.size()) {
+            manifestPath = args.at(++i);
+        } else if (!a.startsWith(QLatin1Char('-')) && targetId.isEmpty()) {
+            targetId = a;
+        } else {
+            err << "omakit show: unexpected argument: " << a << "\n";
+            return 1;
+        }
+    }
+
+    if (targetId.isEmpty()) {
+        err << "omakit show: missing <id> argument\n";
+        return 1;
+    }
+
+    const ScanSnapshot live = SystemScanner::scanNow(paths);
+    ManifestDocument doc;
+    bool isLocalAudit = manifestPath.isEmpty();
+    if (!isLocalAudit) {
+        const auto loaded = ManifestStore::loadFromFile(manifestPath);
+        if (!loaded.ok) {
+            err << "omakit show: " << loaded.error << "\n";
+            return 1;
+        }
+        doc = LiveReconciler::reconcile(loaded.document, live, paths, false);
+    } else {
+        doc = LiveReconciler::reconcile(live.manifest, live, paths, true);
+    }
+
+    const StateStore stateStore(paths);
+    StateStore::applyOverrides(doc, stateStore.loadOverrides());
+    StateStore::enrichWithHistory(doc, stateStore.latestHistoryByItemId());
+
+    const CustomizationItem *found = nullptr;
+    for (const auto &it : doc.items) {
+        if (it.id == targetId) {
+            found = &it;
+            break;
+        }
+    }
+    if (!found) {
+        err << "omakit show: unknown item ID: " << targetId << "\n";
+        return 1;
+    }
+
+    const CustomizationItem &it = *found;
+    const ActionPlanner planner(paths);
+    const ActionKind primaryAction =
+        isLocalAudit ? (it.liveStatus == LiveStatus::RemovedFromStock ? ActionKind::RestoreStock
+                                                                      : (it.uninstall.supported ? ActionKind::Uninstall
+                                                                                                : ActionKind::Manual))
+                     : ((it.liveStatus == LiveStatus::NotInstalled || it.liveStatus == LiveStatus::Differs)
+                            ? (it.reinstall.supported ? ActionKind::Install : ActionKind::Manual)
+                            : (it.uninstall.supported ? ActionKind::Uninstall : ActionKind::Manual));
+    const ActionPlan plan = planner.planItem(it, primaryAction, live, doc);
+    const SafetySummary safety = LiveReconciler::buildSafetySummary(it, primaryAction, plan, paths);
+
+    const BackupManager backupMgr(paths);
+    QJsonArray backupsArr;
+    for (const auto &b : backupMgr.listBackups(50)) {
+        if (b.itemId == it.id) {
+            backupsArr.append(QJsonObject{
+                {"backup_id", b.backupId},
+                {"created_at", b.createdAt},
+                {"size_bytes", static_cast<qint64>(b.sizeBytes)},
+                {"paths", QJsonArray::fromStringList(b.originalPaths)},
+            });
+        }
+    }
+
+    if (jsonMode) {
+        const QJsonObject payload{
+            {"id", it.id},
+            {"name", it.name},
+            {"category", it.category},
+            {"subcategory", it.subcategory},
+            {"description", it.description},
+            {"plain_summary", it.plainSummary},
+            {"portability", portabilityToString(it.portability)},
+            {"portability_override", it.portabilityOverride},
+            {"live_status", liveStatusToString(it.liveStatus)},
+            {"live_detail", it.liveDetail},
+            {"drift_direction", it.driftDirection},
+            {"user_note", it.userNote},
+            {"ignored", it.ignored},
+            {"paths", QJsonArray::fromStringList(it.paths)},
+            {"warnings", QJsonArray::fromStringList(it.warnings)},
+            {"timestamps", QJsonObject{
+                               {"machine_created_at", formatIsoTimestamp(it.machineCreatedAt)},
+                               {"machine_modified_at", formatIsoTimestamp(it.machineModifiedAt)},
+                               {"machine_timestamp_source", it.machineTimestampSource},
+                               {"manifest_added_at", formatIsoTimestamp(it.manifestAddedAt)},
+                               {"manifest_updated_at", formatIsoTimestamp(it.manifestUpdatedAt)},
+                               {"upstream_commit_at", formatIsoTimestamp(it.upstreamCommitAt)},
+                               {"last_applied_at", formatIsoTimestamp(it.lastAppliedAt)},
+                               {"last_applied_action", it.lastAppliedAction},
+                           }},
+            {"config_diff", QJsonObject{
+                                {"stock_path", it.configDiff.stockPath},
+                                {"unified_diff", it.configDiff.unifiedDiff},
+                                {"added_lines", it.configDiff.addedLines},
+                                {"removed_lines", it.configDiff.removedLines},
+                                {"live_unified_diff", it.configDiff.liveUnifiedDiff},
+                                {"live_added_lines", it.configDiff.liveAddedLines},
+                                {"live_removed_lines", it.configDiff.liveRemovedLines},
+                                {"content", it.configDiff.content},
+                            }},
+            {"safety_summary", QJsonObject{
+                                   {"primary_action", actionKindToString(primaryAction)},
+                                   {"impact", safety.impactText},
+                                   {"reversibility", safety.reversibilityText},
+                                   {"requires_root", safety.requiresRoot},
+                                   {"will_create_backup", safety.willCreateBackup},
+                                   {"is_destructive", safety.isDestructive},
+                                   {"blocked", safety.blocked},
+                               }},
+            {"backups", backupsArr},
+        };
+        out << QString::fromUtf8(QJsonDocument(payload).toJson(QJsonDocument::Indented));
+        return 0;
+    }
+
+    out << it.name << " (" << it.id << ")\n";
+    out << "  Category: " << it.category << "/" << it.subcategory
+        << " · Portability: " << portabilityToString(it.portability)
+        << " · Status: " << liveStatusToString(it.liveStatus) << "\n";
+    if (!it.plainSummary.isEmpty())
+        out << "  Summary:  " << it.plainSummary << "\n";
+    if (!it.userNote.isEmpty())
+        out << "  Note:     " << it.userNote << "\n";
+    if (it.machineModifiedAt.isValid())
+        out << "  Machine:  " << formatIsoTimestamp(it.machineModifiedAt) << " (" << it.machineTimestampSource << ")\n";
+    if (it.manifestUpdatedAt.isValid())
+        out << "  Manifest: " << formatIsoTimestamp(it.manifestUpdatedAt) << "\n";
+    out << "  Safety:   " << safety.impactText << " " << safety.reversibilityText << "\n";
+    if (!it.configDiff.liveUnifiedDiff.isEmpty()) {
+        out << "\n--- Live vs Manifest (+" << it.configDiff.liveAddedLines << "/-" << it.configDiff.liveRemovedLines
+            << ") ---\n"
+            << it.configDiff.liveUnifiedDiff << "\n";
+    } else if (!it.configDiff.unifiedDiff.isEmpty()) {
+        out << "\n--- Diff vs Stock (+" << it.configDiff.addedLines << "/-" << it.configDiff.removedLines << ") ---\n"
+            << it.configDiff.unifiedDiff << "\n";
+    }
+    return 0;
+}
+
+int cmdHistory(const QStringList &args, const SystemPaths &paths) {
+    QTextStream out(stdout);
+    QTextStream err(stderr);
+
+    bool jsonMode = false;
+    int limit = 50;
+
+    for (int i = 0; i < args.size(); ++i) {
+        const QString &a = args.at(i);
+        if (a == QLatin1String("--json")) {
+            jsonMode = true;
+        } else if (a == QLatin1String("--limit") && i + 1 < args.size()) {
+            bool ok = false;
+            const int n = args.at(++i).toInt(&ok);
+            if (!ok || n < 0) {
+                err << "omakit history: invalid --limit value\n";
+                return 1;
+            }
+            limit = n;
+        } else {
+            err << "omakit history: unknown option: " << a << "\n";
+            return 1;
+        }
+    }
+
+    const StateStore store(paths);
+    const auto entries = store.loadHistory(limit);
+
+    if (jsonMode) {
+        QJsonArray arr;
+        for (const auto &e : entries) {
+            arr.append(QJsonObject{
+                {"timestamp", e.timestamp},
+                {"item_id", e.itemId},
+                {"item_name", e.itemName},
+                {"action", e.action},
+                {"success", e.success},
+                {"exit_code", e.exitCode},
+                {"backup_id", e.backupId},
+                {"before_status", e.beforeStatus},
+                {"after_status", e.afterStatus},
+                {"duration_ms", static_cast<qint64>(e.durationMs)},
+                {"error_text", e.errorText},
+            });
+        }
+        const QJsonObject payload{{"count", entries.size()}, {"entries", arr}};
+        out << QString::fromUtf8(QJsonDocument(payload).toJson(QJsonDocument::Indented));
+        return 0;
+    }
+
+    if (entries.isEmpty()) {
+        out << "No recorded actions yet.\n";
+        return 0;
+    }
+    for (const auto &e : entries) {
+        out << e.timestamp << "  [" << (e.success ? "ok" : "fail") << "] " << e.action << "  " << e.itemId;
+        if (!e.backupId.isEmpty())
+            out << "  (backup: " << e.backupId << ")";
+        out << "\n";
+    }
+    return 0;
+}
+
+int cmdBackups(const QStringList &args, const SystemPaths &paths) {
+    QTextStream out(stdout);
+    QTextStream err(stderr);
+
+    bool jsonMode = false;
+    bool pruneMode = false;
+    int keepCount = 0;
+    int keepDays = 0;
+
+    for (int i = 0; i < args.size(); ++i) {
+        const QString &a = args.at(i);
+        if (a == QLatin1String("--json")) {
+            jsonMode = true;
+        } else if (a == QLatin1String("--prune")) {
+            pruneMode = true;
+        } else if (a == QLatin1String("--keep") && i + 1 < args.size()) {
+            bool ok = false;
+            keepCount = args.at(++i).toInt(&ok);
+            if (!ok || keepCount < 0) {
+                err << "omakit backups: invalid --keep value\n";
+                return 1;
+            }
+        } else if (a == QLatin1String("--days") && i + 1 < args.size()) {
+            bool ok = false;
+            keepDays = args.at(++i).toInt(&ok);
+            if (!ok || keepDays < 0) {
+                err << "omakit backups: invalid --days value\n";
+                return 1;
+            }
+        } else {
+            err << "omakit backups: unknown option: " << a << "\n";
+            return 1;
+        }
+    }
+
+    const BackupManager mgr(paths);
+    if (pruneMode) {
+        if (keepCount == 0 && keepDays == 0) {
+            err << "omakit backups --prune requires --keep <N> and/or --days <D>\n";
+            return 1;
+        }
+        const auto pruned = mgr.pruneBackups(keepCount, keepDays);
+        if (jsonMode) {
+            const QJsonObject payload{
+                {"removed_count", pruned.removedCount},
+                {"freed_bytes", static_cast<qint64>(pruned.freedBytes)},
+                {"removed_ids", QJsonArray::fromStringList(pruned.removedIds)},
+            };
+            out << QString::fromUtf8(QJsonDocument(payload).toJson(QJsonDocument::Indented));
+            return 0;
+        }
+        out << "Pruned " << pruned.removedCount << " backup(s), freed " << pruned.freedBytes << " bytes.\n";
+        return 0;
+    }
+
+    const auto backups = mgr.listBackups(0);
+    qint64 totalBytes = 0;
+    QJsonArray arr;
+    for (const auto &b : backups) {
+        totalBytes += b.sizeBytes;
+        arr.append(QJsonObject{
+            {"backup_id", b.backupId},
+            {"item_id", b.itemId},
+            {"item_name", b.itemName},
+            {"created_at", b.createdAt},
+            {"size_bytes", static_cast<qint64>(b.sizeBytes)},
+            {"paths", QJsonArray::fromStringList(b.originalPaths)},
+        });
+    }
+
+    if (jsonMode) {
+        const QJsonObject payload{
+            {"backup_dir", mgr.backupRootDir()},
+            {"count", backups.size()},
+            {"total_bytes", static_cast<qint64>(totalBytes)},
+            {"backups", arr},
+        };
+        out << QString::fromUtf8(QJsonDocument(payload).toJson(QJsonDocument::Indented));
+        return 0;
+    }
+
+    out << "Backups (" << backups.size() << ", " << totalBytes << " bytes) in " << mgr.backupRootDir() << "\n";
+    for (const auto &b : backups) {
+        out << "  " << b.backupId << "  " << b.createdAt << "  " << b.itemId << " (" << b.sizeBytes << " B)\n";
+    }
+    return 0;
+}
+
+int cmdRestore(const QStringList &args, const SystemPaths &paths) {
+    QTextStream out(stdout);
+    QTextStream err(stderr);
+
+    bool diffOnly = false;
+    bool confirmYes = false;
+    bool jsonMode = false;
+    QString backupId;
+
+    for (int i = 0; i < args.size(); ++i) {
+        const QString &a = args.at(i);
+        if (a == QLatin1String("--diff")) {
+            diffOnly = true;
+        } else if (a == QLatin1String("--yes")) {
+            confirmYes = true;
+        } else if (a == QLatin1String("--json")) {
+            jsonMode = true;
+        } else if (!a.startsWith(QLatin1Char('-')) && backupId.isEmpty()) {
+            backupId = a;
+        } else {
+            err << "omakit restore: unexpected argument: " << a << "\n";
+            return 1;
+        }
+    }
+
+    if (backupId.isEmpty()) {
+        err << "omakit restore: usage: omakit restore <backup-id> [--diff] [--yes] [--json]\n";
+        return 1;
+    }
+
+    const BackupManager mgr(paths);
+    if (diffOnly || !confirmYes) {
+        const auto preview = mgr.previewRestoreDiff(backupId);
+        if (!preview.ok) {
+            err << "omakit restore: " << preview.error << "\n";
+            return 1;
+        }
+        if (jsonMode) {
+            QJsonArray entriesArr;
+            for (const auto &e : preview.entries) {
+                entriesArr.append(QJsonObject{
+                    {"path", e.path},
+                    {"display_path", e.displayPath},
+                    {"status", e.status},
+                    {"added_lines", e.addedLines},
+                    {"removed_lines", e.removedLines},
+                    {"unified_diff", e.unifiedDiff},
+                });
+            }
+            const QJsonObject payload{
+                {"backup_id", preview.backupId},
+                {"dry_run", true},
+                {"total_added", preview.totalAdded},
+                {"total_removed", preview.totalRemoved},
+                {"entries", entriesArr},
+            };
+            out << QString::fromUtf8(QJsonDocument(payload).toJson(QJsonDocument::Indented));
+            return 0;
+        }
+
+        out << "Restore preview for " << preview.backupId << " (+" << preview.totalAdded << "/-"
+            << preview.totalRemoved << " lines across " << preview.entries.size() << " file(s)):\n";
+        for (const auto &e : preview.entries) {
+            out << "  [" << e.status << "] " << e.displayPath << "\n";
+            if (!e.unifiedDiff.isEmpty())
+                out << e.unifiedDiff << "\n";
+        }
+        if (!diffOnly)
+            out << "\nPass --yes to apply this restore.\n";
+        return 0;
+    }
+
+    const QDateTime started = QDateTime::currentDateTimeUtc();
+    const auto res = mgr.restoreBackup(backupId);
+    const StateStore store(paths);
+    ActionHistoryEntry he;
+    he.timestamp = QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
+    he.itemId = backupId;
+    he.itemName = backupId;
+    he.action = QStringLiteral("restore");
+    he.success = res.ok;
+    he.exitCode = res.ok ? 0 : 1;
+    he.backupId = backupId;
+    he.durationMs = started.msecsTo(QDateTime::currentDateTimeUtc());
+    he.errorText = res.error;
+    store.appendHistory(he);
+
+    if (!res.ok) {
+        err << "omakit restore: " << res.error << "\n";
+        return 1;
+    }
+    if (jsonMode) {
+        const QJsonObject payload{
+            {"backup_id", backupId},
+            {"restored", true},
+            {"restored_paths", QJsonArray::fromStringList(res.restoredPaths)},
+        };
+        out << QString::fromUtf8(QJsonDocument(payload).toJson(QJsonDocument::Indented));
+        return 0;
+    }
+    out << "Restored " << res.restoredPaths.size() << " path(s) from " << backupId << "\n";
     return 0;
 }
 
@@ -607,7 +1048,8 @@ bool cliNeedsDisplay(int argc, char *argv[]) {
         return true;
     if (arg1 == QLatin1String("-h") || arg1 == QLatin1String("--help") || arg1 == QLatin1String("-v")
         || arg1 == QLatin1String("--version") || arg1 == QLatin1String("scan") || arg1 == QLatin1String("diff")
-        || arg1 == QLatin1String("plan") || arg1 == QLatin1String("skill")
+        || arg1 == QLatin1String("show") || arg1 == QLatin1String("plan") || arg1 == QLatin1String("history")
+        || arg1 == QLatin1String("backups") || arg1 == QLatin1String("restore") || arg1 == QLatin1String("skill")
         || arg1 == QLatin1String("--pkexec-pacman")) {
         return false;
     }
@@ -680,8 +1122,24 @@ CliResult runCli(int argc, char *argv[], const SystemPaths &paths) {
         result.exitCode = cmdDiff(rest, paths);
         return result;
     }
+    if (cmd == QLatin1String("show")) {
+        result.exitCode = cmdShow(rest, paths);
+        return result;
+    }
     if (cmd == QLatin1String("plan")) {
         result.exitCode = cmdPlan(rest, paths);
+        return result;
+    }
+    if (cmd == QLatin1String("history")) {
+        result.exitCode = cmdHistory(rest, paths);
+        return result;
+    }
+    if (cmd == QLatin1String("backups")) {
+        result.exitCode = cmdBackups(rest, paths);
+        return result;
+    }
+    if (cmd == QLatin1String("restore")) {
+        result.exitCode = cmdRestore(rest, paths);
         return result;
     }
     if (cmd == QLatin1String("skill")) {
