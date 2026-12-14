@@ -5,12 +5,17 @@
 #include "portalfilepicker.h"
 
 #include <QClipboard>
+#include <QCollator>
 #include <QDesktopServices>
 #include <QDir>
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QHostInfo>
+#include <QMetaObject>
+#include <QPointer>
 #include <QProcess>
+#include <QSettings>
+#include <QThread>
 #include <QTimer>
 #include <QUrl>
 #include <algorithm>
@@ -44,6 +49,53 @@ bool matchesPortabilityFilter(omakit::Portability p, bool showPortable, bool sho
     return showPortable;
 }
 
+bool isUninstallOnlyWarning(const QString &w) {
+    const QString low = w.toLower();
+    return low.contains(QLatin1String("switches back to"))
+        || low.contains(QLatin1String("switches active theme back"))
+        || low.contains(QLatin1String("removed directly without local backup"))
+        || low.contains(QLatin1String("cascade removal"))
+        || low.contains(QLatin1String("keep backup before removing"))
+        || low.contains(QLatin1String("stops automatic"))
+        || low.contains(QLatin1String("reverting replaces"))
+        || low.contains(QLatin1String("reverting configs"))
+        || low.contains(QLatin1String("restores omarchy stock"))
+        || low.contains(QLatin1String("resets bar layout"))
+        || low.contains(QLatin1String("keeping stock omarchy"))
+        || low.contains(QLatin1String("keeping shared package"))
+        || low.contains(QLatin1String("disable only"))
+        || low.contains(QLatin1String("never blindly delete"))
+        || low.contains(QLatin1String("remove via vendor uninstaller"));
+}
+
+int walkthroughDependencyRank(const omakit::CustomizationItem &it) {
+    if (it.id == QLatin1String("system:omarchy-repo-channel"))
+        return 0;
+    if (it.category == QLatin1String("packages"))
+        return it.subcategory == QLatin1String("aur") ? 2 : 1;
+    if (it.category == QLatin1String("languages"))
+        return 3;
+    if (it.category == QLatin1String("themes"))
+        return 4;
+    if (it.category == QLatin1String("plugins"))
+        return 5;
+    if (it.category == QLatin1String("hooks"))
+        return 6;
+    if (it.category == QLatin1String("configs"))
+        return 7;
+    if (it.category == QLatin1String("webapps"))
+        return 8;
+    if (it.category == QLatin1String("binaries") || it.category == QLatin1String("external_software"))
+        return 9;
+    if (it.category == QLatin1String("services"))
+        return 10;
+    if (it.category == QLatin1String("ai_agents"))
+        return 11;
+    if (it.category == QLatin1String("defaults"))
+        return 12;
+    return 13;
+}
+
 } // namespace
 
 Backend::Backend(const omakit::SystemPaths &paths, FilePicker *picker, bool autoScan, QObject *parent)
@@ -58,6 +110,8 @@ Backend::Backend(const omakit::SystemPaths &paths, FilePicker *picker, bool auto
     m_itemProxy.setSourceModel(&m_itemModel);
     m_stackProxy.setSourceModel(&m_stackModel);
     m_stackProxy.setItemsModel(&m_itemModel);
+    loadSortPreferences();
+    applySortConfig();
 
     connect(&m_itemProxy, &omakit::ItemFilterProxyModel::filterChanged, this, &Backend::filterStateChanged);
     connect(&m_stackProxy, &omakit::StackFilterProxyModel::filterChanged, this, &Backend::filterStateChanged);
@@ -65,6 +119,9 @@ Backend::Backend(const omakit::SystemPaths &paths, FilePicker *picker, bool auto
     connect(&m_scanner, &omakit::SystemScanner::scanStarted, this, &Backend::scanStateChanged);
     connect(&m_scanner, &omakit::SystemScanner::scanFinished, this, [this](const omakit::ScanSnapshot &snapshot) {
         m_liveSnapshot = snapshot;
+        m_cascadeCache.clear();
+        m_cascadeInFlight.clear();
+        ++m_cascadeGen;
         m_hasData = true;
         rebuildActiveView();
         emit scanStateChanged();
@@ -248,10 +305,80 @@ void Backend::setStatusFilter(const QString &status) {
     emit filterStateChanged();
 }
 
+void Backend::setSortMode(const QString &mode) {
+    const omakit::SortMode parsed = omakit::sortModeFromString(mode, m_sortMode);
+    if (m_sortMode == parsed)
+        return;
+    m_sortMode = parsed;
+    applySortConfig();
+    saveSortPreferences();
+    if (m_walkthroughActive && m_walkthroughOrderMode == QLatin1String("active_sort"))
+        rebuildWalkthroughEntries();
+    emit sortStateChanged();
+    emit filterStateChanged();
+}
+
+void Backend::setSortDescending(bool descending) {
+    if (m_sortDescending == descending)
+        return;
+    m_sortDescending = descending;
+    applySortConfig();
+    saveSortPreferences();
+    if (m_walkthroughActive && m_walkthroughOrderMode == QLatin1String("active_sort"))
+        rebuildWalkthroughEntries();
+    emit sortStateChanged();
+    emit filterStateChanged();
+}
+
+void Backend::setGroupingEnabled(bool enabled) {
+    if (m_groupingEnabled == enabled)
+        return;
+    m_groupingEnabled = enabled;
+    applySortConfig();
+    saveSortPreferences();
+    emit sortStateChanged();
+    emit filterStateChanged();
+}
+
+void Backend::selectSortMode(const QString &mode) {
+    const omakit::SortMode parsed = omakit::sortModeFromString(mode, m_sortMode);
+    const bool defaultDesc = omakit::sortModeDefaultDescending(parsed);
+    if (m_sortMode == parsed && m_sortDescending == defaultDesc)
+        return;
+    m_sortMode = parsed;
+    m_sortDescending = defaultDesc;
+    applySortConfig();
+    saveSortPreferences();
+    if (m_walkthroughActive && m_walkthroughOrderMode == QLatin1String("active_sort"))
+        rebuildWalkthroughEntries();
+    emit sortStateChanged();
+    emit filterStateChanged();
+}
+
+void Backend::toggleSortDirection() {
+    setSortDescending(!m_sortDescending);
+}
+
+int Backend::sectionCount(const QString &sectionKey) const {
+    return m_stacksScope ? m_stackProxy.sectionCount(sectionKey) : m_itemProxy.sectionCount(sectionKey);
+}
+
 void Backend::setWalkthroughSkipMatching(bool skip) {
     if (m_walkthroughSkipMatching == skip)
         return;
     m_walkthroughSkipMatching = skip;
+    if (m_walkthroughActive)
+        rebuildWalkthroughEntries();
+    emit walkthroughChanged();
+}
+
+void Backend::setWalkthroughOrderMode(const QString &mode) {
+    const QString norm = (mode == QLatin1String("active_sort")) ? QStringLiteral("active_sort")
+                                                                : QStringLiteral("dependency");
+    if (m_walkthroughOrderMode == norm)
+        return;
+    m_walkthroughOrderMode = norm;
+    saveSortPreferences();
     if (m_walkthroughActive)
         rebuildWalkthroughEntries();
     emit walkthroughChanged();
@@ -438,14 +565,25 @@ QVariantMap Backend::preflightSummary() {
     }
 
     QStringList cascadeRemovals;
+    QStringList stockBaseHits;
     bool blockedByStockBase = false;
     if (!pkgsToDrop.isEmpty()) {
-        const auto check = m_planner.checkPackageRemovalCascade(pkgsToDrop, m_liveSnapshot.stockBasePackages);
+        QStringList sortedPkgs = pkgsToDrop;
+        sortedPkgs.sort();
+        const QString cacheKey = sortedPkgs.join(QLatin1Char(','));
+        omakit::ActionPlanner::CascadeCheck check;
+        if (m_cascadeCache.contains(cacheKey)) {
+            check = m_cascadeCache.value(cacheKey);
+        } else {
+            check = m_planner.checkPackageRemovalCascade(pkgsToDrop, m_liveSnapshot.stockBasePackages);
+            m_cascadeCache.insert(cacheKey, check);
+        }
         cascadeRemovals = check.wouldRemove;
+        stockBaseHits = check.stockBaseHits;
         blockedByStockBase = !check.stockBaseHits.isEmpty();
         if (blockedByStockBase) {
-            warnings << QStringLiteral("Removing selected packages would also remove stock Omarchy base packages: %1")
-                            .arg(check.stockBaseHits.join(QStringLiteral(", ")));
+            warnings << (tr("Blocked: removing this would remove protected stock Omarchy packages.")
+                         + QStringLiteral(" (%1)").arg(check.stockBaseHits.join(QStringLiteral(", "))));
         }
     }
 
@@ -457,6 +595,7 @@ QVariantMap Backend::preflightSummary() {
         {"backupPaths", backupPaths},
         {"warnings", warnings},
         {"cascadeRemovals", cascadeRemovals},
+        {"stockBaseHits", stockBaseHits},
         {"blockedByStockBase", blockedByStockBase},
     };
 }
@@ -611,8 +750,11 @@ bool Backend::openManifestFile(const QString &path) {
     m_showMachineSpecific = false;
     m_itemProxy.setPortabilityFilters(m_showPortable, m_showPersonal, m_showMachineSpecific);
     m_stackProxy.setPortabilityFilters(m_showPortable, m_showPersonal, m_showMachineSpecific);
+    loadSortPreferences();
+    applySortConfig();
     dismissErrorBanner();
     rebuildActiveView();
+    emit sortStateChanged();
     emit filterStateChanged();
     return true;
 }
@@ -627,7 +769,10 @@ void Backend::returnToLocalAudit() {
     m_showMachineSpecific = true;
     m_itemProxy.setPortabilityFilters(m_showPortable, m_showPersonal, m_showMachineSpecific);
     m_stackProxy.setPortabilityFilters(m_showPortable, m_showPersonal, m_showMachineSpecific);
+    loadSortPreferences();
+    applySortConfig();
     rebuildActiveView();
+    emit sortStateChanged();
     emit filterStateChanged();
 }
 
@@ -735,6 +880,9 @@ void Backend::dismissNoticeBanner() {
 
 void Backend::loadSnapshotForTesting(const omakit::ScanSnapshot &snapshot) {
     m_liveSnapshot = snapshot;
+    m_cascadeCache.clear();
+    m_cascadeInFlight.clear();
+    ++m_cascadeGen;
     m_hasData = true;
     rebuildActiveView();
 }
@@ -824,6 +972,15 @@ void Backend::rebuildActiveView() {
 void Backend::rebuildCountsAndCategories() {
     m_portableCount = m_personalCount = m_machineSpecificCount = 0;
     m_missingCount = m_installedCount = m_differsCount = m_removedStockCount = m_manualCount = 0;
+    int changedToday = 0;
+    int changedThisWeek = 0;
+    int changedThisMonth = 0;
+    int unrecorded = 0;
+    int highRisk = 0;
+    QDateTime mostRecentDt;
+    QString mostRecentName;
+    const QDateTime nowUtc = QDateTime::currentDateTimeUtc();
+
     QHash<QString, int> catCounts;
     for (const auto &it : m_activeDoc.items) {
         switch (it.portability) {
@@ -840,14 +997,66 @@ void Backend::rebuildCountsAndCategories() {
         case omakit::LiveStatus::Unknown: break;
         }
         catCounts[it.category] += 1;
+        if (omakit::hasHighRiskWarning(it))
+            ++highRisk;
+
+        const QDateTime &ts = m_importedMode && !it.machineModifiedAt.isValid() ? it.manifestUpdatedAt
+                                                                                : it.machineModifiedAt;
+        const QString bucket = omakit::timeBucketKey(ts, nowUtc);
+        if (bucket == QLatin1String("today")) {
+            ++changedToday;
+            ++changedThisWeek;
+            ++changedThisMonth;
+        } else if (bucket == QLatin1String("yesterday") || bucket == QLatin1String("this_week")) {
+            ++changedThisWeek;
+            ++changedThisMonth;
+        } else if (bucket == QLatin1String("this_month")) {
+            ++changedThisMonth;
+        } else if (bucket == QLatin1String("unrecorded")) {
+            ++unrecorded;
+        }
+        if (ts.isValid() && (!mostRecentDt.isValid() || ts > mostRecentDt)) {
+            mostRecentDt = ts;
+            mostRecentName = it.name;
+        }
     }
 
     m_categoryOptions.clear();
     m_categoryOptions.append(QVariantMap{{"id", QString()}, {"count", m_activeDoc.items.size()}});
     QStringList cats = catCounts.keys();
     cats.sort();
-    for (const QString &cat : cats)
-        m_categoryOptions.append(QVariantMap{{"id", cat}, {"count", catCounts.value(cat)}});
+    QVariantMap byCategoryMap;
+    for (const QString &cat : cats) {
+        const int c = catCounts.value(cat);
+        m_categoryOptions.append(QVariantMap{{"id", cat}, {"count", c}});
+        byCategoryMap.insert(cat, c);
+    }
+
+    m_overviewSummary = {
+        {"totalCount", m_activeDoc.items.size()},
+        {"stackCount", m_activeDoc.stacks.size()},
+        {"importedMode", m_importedMode},
+        {"sourceHost", sourceHost()},
+        {"omarchyVersion", omarchyVersion()},
+        {"omarchyChannel", omarchyChannel()},
+        {"generatedAt", sourceTimestamp()},
+        {"changedTodayCount", changedToday},
+        {"changedThisWeekCount", changedThisWeek},
+        {"changedThisMonthCount", changedThisMonth},
+        {"unrecordedCount", unrecorded},
+        {"mostRecentChangeAt", omakit::formatIsoTimestamp(mostRecentDt)},
+        {"mostRecentItemName", mostRecentName},
+        {"portableCount", m_portableCount},
+        {"personalCount", m_personalCount},
+        {"machineSpecificCount", m_machineSpecificCount},
+        {"missingCount", m_missingCount},
+        {"installedCount", m_installedCount},
+        {"differsCount", m_differsCount},
+        {"removedStockCount", m_removedStockCount},
+        {"manualCount", m_manualCount},
+        {"highRiskCount", highRisk},
+        {"byCategory", byCategoryMap},
+    };
 }
 
 void Backend::rebuildSelectedDetail() {
@@ -869,7 +1078,11 @@ void Backend::rebuildWalkthroughEntries() {
     QList<omakit::WalkthroughEntry> entries;
 
     // 1. Composite stacks first so multi-part setups are decided as units.
-    for (const auto &st : m_activeDoc.stacks) {
+    QList<omakit::CompositeStack> orderedStacks = m_activeDoc.stacks;
+    if (m_walkthroughOrderMode == QLatin1String("active_sort"))
+        omakit::sortStacks(orderedStacks, m_sortMode, m_sortDescending);
+
+    for (const auto &st : orderedStacks) {
         if (!matchesPortabilityFilter(st.portability, m_showPortable, m_showPersonal, m_showMachineSpecific))
             continue;
         if (m_walkthroughSkipMatching && stackMatchesTargetInMode(st, m_importedMode))
@@ -891,14 +1104,23 @@ void Backend::rebuildWalkthroughEntries() {
         entries.append(e);
     }
 
-    // 2. Remaining items ordered by category then name.
+    // 2. Remaining items ordered by dependency rank (default) or active sort mode.
     QList<omakit::CustomizationItem> sortedItems = m_activeDoc.items;
-    std::sort(sortedItems.begin(), sortedItems.end(),
-              [](const omakit::CustomizationItem &a, const omakit::CustomizationItem &b) {
-                  if (a.category != b.category)
-                      return a.category < b.category;
-                  return a.name.compare(b.name, Qt::CaseInsensitive) < 0;
-              });
+    if (m_walkthroughOrderMode == QLatin1String("active_sort")) {
+        omakit::sortItems(sortedItems, m_sortMode, m_sortDescending);
+    } else {
+        QCollator collator;
+        collator.setCaseSensitivity(Qt::CaseInsensitive);
+        collator.setNumericMode(true);
+        std::stable_sort(sortedItems.begin(), sortedItems.end(),
+                         [&](const omakit::CustomizationItem &a, const omakit::CustomizationItem &b) {
+                             const int ra = walkthroughDependencyRank(a);
+                             const int rb = walkthroughDependencyRank(b);
+                             if (ra != rb)
+                                 return ra < rb;
+                             return collator.compare(a.name, b.name) < 0;
+                         });
+    }
 
     for (const auto &it : sortedItems) {
         if (!matchesPortabilityFilter(it.portability, m_showPortable, m_showPersonal, m_showMachineSpecific))
@@ -992,6 +1214,82 @@ void Backend::syncQueueSelectionStates() {
     m_stackModel.setCheckedIds(ids);
 }
 
+QString Backend::preferencesFilePath() const {
+    if (!m_paths.backupDir.isEmpty())
+        return QFileInfo(m_paths.backupDir).absolutePath() + QStringLiteral("/preferences.ini");
+    if (!m_paths.stateDir.isEmpty())
+        return m_paths.stateDir + QStringLiteral("/preferences.ini");
+    return m_paths.homeDir + QStringLiteral("/.local/state/omakit/preferences.ini");
+}
+
+void Backend::loadSortPreferences() {
+    const QSettings prefs(preferencesFilePath(), QSettings::IniFormat);
+    const QString group = m_importedMode ? QStringLiteral("imported") : QStringLiteral("thisBox");
+    const omakit::SortMode defaultMode = m_importedMode ? omakit::SortMode::Status : omakit::SortMode::MachineModified;
+    const bool defaultDesc = omakit::sortModeDefaultDescending(defaultMode);
+
+    const QString rawMode = prefs.value(group + QStringLiteral("/sortMode"), omakit::sortModeToString(defaultMode)).toString();
+    m_sortMode = omakit::sortModeFromString(rawMode, defaultMode);
+    m_sortDescending = prefs.value(group + QStringLiteral("/sortDescending"), defaultDesc).toBool();
+    m_groupingEnabled = prefs.value(group + QStringLiteral("/groupingEnabled"), true).toBool();
+
+    const QString wtMode = prefs.value(QStringLiteral("walkthrough/orderMode"), QStringLiteral("dependency")).toString();
+    m_walkthroughOrderMode = (wtMode == QLatin1String("active_sort")) ? QStringLiteral("active_sort")
+                                                                      : QStringLiteral("dependency");
+}
+
+void Backend::saveSortPreferences() const {
+    const QString path = preferencesFilePath();
+    QDir().mkpath(QFileInfo(path).absolutePath());
+    QSettings prefs(path, QSettings::IniFormat);
+    const QString group = m_importedMode ? QStringLiteral("imported") : QStringLiteral("thisBox");
+    prefs.setValue(group + QStringLiteral("/sortMode"), omakit::sortModeToString(m_sortMode));
+    prefs.setValue(group + QStringLiteral("/sortDescending"), m_sortDescending);
+    prefs.setValue(group + QStringLiteral("/groupingEnabled"), m_groupingEnabled);
+    prefs.setValue(QStringLiteral("walkthrough/orderMode"), m_walkthroughOrderMode);
+    prefs.sync();
+}
+
+void Backend::applySortConfig() {
+    m_itemProxy.setSortConfig(m_sortMode, m_sortDescending, m_groupingEnabled);
+    m_stackProxy.setSortConfig(m_sortMode, m_sortDescending, m_groupingEnabled);
+}
+
+void Backend::requestAsyncCascadeCheck(const QString &pkgName) const {
+    if (pkgName.isEmpty() || m_cascadeCache.contains(pkgName) || m_cascadeInFlight.contains(pkgName))
+        return;
+    if (!m_liveSnapshot.installedPackages.contains(pkgName))
+        return;
+
+    m_cascadeInFlight.insert(pkgName);
+    const omakit::SystemPaths paths = m_paths;
+    const QSet<QString> stockBase = m_liveSnapshot.stockBasePackages;
+    const quint64 gen = m_cascadeGen;
+    QPointer<Backend> self(const_cast<Backend *>(this));
+
+    QThread *worker = QThread::create([self, paths, stockBase, pkgName, gen]() {
+        const omakit::ActionPlanner planner(paths);
+        const auto check = planner.checkPackageRemovalCascade({pkgName}, stockBase);
+        if (self) {
+            QMetaObject::invokeMethod(
+                self,
+                [self, pkgName, check, gen]() {
+                    if (!self)
+                        return;
+                    self->m_cascadeInFlight.remove(pkgName);
+                    if (self->m_cascadeGen != gen)
+                        return;
+                    self->m_cascadeCache.insert(pkgName, check);
+                    if (!self->m_selectedIsStack && self->m_selectedId == (QStringLiteral("pkg:") + pkgName))
+                        self->rebuildSelectedDetail();
+                },
+                Qt::QueuedConnection);
+        }
+    });
+    connect(worker, &QThread::finished, worker, &QObject::deleteLater);
+    worker->start();
+}
+
 QVariantMap Backend::buildItemDetailMap(const omakit::CustomizationItem &item) const {
     QVariantList pathEntries;
     for (const QString &p : item.paths) {
@@ -1003,12 +1301,11 @@ QVariantMap Backend::buildItemDetailMap(const omakit::CustomizationItem &item) c
         });
     }
 
-    // Resolve planned commands so the preview shows the real execution plan even
-    // when a v1.0 manifest left uninstall or elevation fields sparse.
+    // Resolve planned commands without blocking the GUI thread on pacman -Rs --print.
     QStringList installCmds = item.reinstall.commands;
     bool installElev = item.reinstall.requiresElevation;
     QString installTerminalCmd;
-    const auto installPlan = m_planner.planItem(item, omakit::ActionKind::Install, m_liveSnapshot, m_activeDoc);
+    const auto installPlan = m_planner.planItem(item, omakit::ActionKind::Install, m_liveSnapshot, m_activeDoc, false);
     if (!installPlan.steps.isEmpty()) {
         QStringList planned;
         for (const auto &s : installPlan.steps) {
@@ -1024,7 +1321,40 @@ QVariantMap Backend::buildItemDetailMap(const omakit::CustomizationItem &item) c
 
     QStringList uninstallCmds = item.uninstall.commands;
     bool uninstallElev = item.uninstall.requiresElevation;
-    const auto uninstallPlan = m_planner.planItem(item, omakit::ActionKind::Uninstall, m_liveSnapshot, m_activeDoc);
+    auto uninstallPlan = m_planner.planItem(item, omakit::ActionKind::Uninstall, m_liveSnapshot, m_activeDoc, false);
+
+    // Enrich package uninstall preview from async cascade cache (non-blocking!).
+    QStringList cascadeRemovals = uninstallPlan.cascadeRemovals;
+    bool blockedByStockBase = uninstallPlan.blockedByStockBase;
+    if (item.id.startsWith(QLatin1String("pkg:"))) {
+        const QString pkg = item.id.mid(4);
+        if (m_cascadeCache.contains(pkg)) {
+            const auto cc = m_cascadeCache.value(pkg);
+            cascadeRemovals = cc.wouldRemove;
+            if (!cc.stockBaseHits.isEmpty()) {
+                blockedByStockBase = true;
+                const QString msg =
+                    QStringLiteral("Blocked: removing '%1' would affect protected Omarchy/base package(s): %2.")
+                        .arg(pkg, cc.stockBaseHits.join(QStringLiteral(", ")));
+                if (!uninstallPlan.warnings.contains(msg))
+                    uninstallPlan.warnings.append(msg);
+            } else {
+                QStringList extras;
+                for (const QString &r : cc.wouldRemove)
+                    if (r != pkg)
+                        extras.append(r);
+                if (!extras.isEmpty()) {
+                    const QString msg = QStringLiteral("Cascade removal of '%1' will also remove: %2")
+                                            .arg(pkg, extras.join(QStringLiteral(", ")));
+                    if (!uninstallPlan.warnings.contains(msg))
+                        uninstallPlan.warnings.append(msg);
+                }
+            }
+        } else {
+            requestAsyncCascadeCheck(pkg);
+        }
+    }
+
     if (!uninstallPlan.steps.isEmpty()) {
         QStringList planned;
         for (const auto &s : uninstallPlan.steps)
@@ -1035,10 +1365,24 @@ QVariantMap Backend::buildItemDetailMap(const omakit::CustomizationItem &item) c
         uninstallElev = uninstallPlan.elevatedStepCount > 0;
     }
 
-    QStringList mergedWarnings = item.warnings;
+    QStringList installWarnings;
+    for (const QString &w : item.warnings) {
+        if (!isUninstallOnlyWarning(w) && !installWarnings.contains(w))
+            installWarnings << w;
+    }
+    for (const QString &w : installPlan.warnings) {
+        if (!isUninstallOnlyWarning(w) && !installWarnings.contains(w))
+            installWarnings << w;
+    }
+
+    QStringList uninstallWarnings = item.warnings;
     for (const QString &w : uninstallPlan.warnings)
-        if (!mergedWarnings.contains(w))
-            mergedWarnings << w;
+        if (!uninstallWarnings.contains(w))
+            uninstallWarnings << w;
+
+    const omakit::ActionKind primary = defaultActionForItem(item);
+    const bool primaryIsInstall = (primary == omakit::ActionKind::Install || primary == omakit::ActionKind::RestoreStock);
+    const QStringList &mergedWarnings = primaryIsInstall ? installWarnings : uninstallWarnings;
 
     QStringList backupPaths = item.backupPaths;
     for (const QString &bp : uninstallPlan.backupPaths)
@@ -1081,20 +1425,32 @@ QVariantMap Backend::buildItemDetailMap(const omakit::CustomizationItem &item) c
         {"group", item.details.value(QStringLiteral("group")).toString()},
         {"schedule", item.details.value(QStringLiteral("schedule")).toString()},
         {"execStart", item.details.value(QStringLiteral("exec_start")).toString()},
+        {"machineCreatedAt", omakit::formatIsoTimestamp(item.machineCreatedAt)},
+        {"machineModifiedAt", omakit::formatIsoTimestamp(item.machineModifiedAt)},
+        {"machineTimestampSource", item.machineTimestampSource},
+        {"manifestAddedAt", omakit::formatIsoTimestamp(item.manifestAddedAt)},
+        {"manifestUpdatedAt", omakit::formatIsoTimestamp(item.manifestUpdatedAt)},
+        {"upstreamCommitAt", omakit::formatIsoTimestamp(item.upstreamCommitAt)},
+        {"driftDirection", item.driftDirection},
+        {"hasHighRiskWarning", omakit::hasHighRiskWarning(item) || blockedByStockBase},
+        {"cascadeRemovals", cascadeRemovals},
+        {"blockedByStockBase", blockedByStockBase},
         {"installSupported", item.reinstall.supported || installPlan.automated},
         {"installMethod", item.reinstall.method},
         {"installRequiresElevation", installElev},
         {"installCommands", installCmds},
         {"installTerminalCommand", installTerminalCmd},
         {"installNotes", item.reinstall.notes},
-        {"uninstallSupported", item.uninstall.supported || uninstallPlan.automated},
+        {"uninstallSupported", (item.uninstall.supported || uninstallPlan.automated) && !blockedByStockBase},
         {"uninstallMethod", item.uninstall.method},
         {"uninstallRequiresElevation", uninstallElev},
         {"uninstallCommands", uninstallCmds},
         {"uninstallTier1Commands", item.uninstall.tier1Commands},
         {"uninstallNotes", item.uninstall.notes},
-        {"primaryAction", omakit::actionKindToString(defaultActionForItem(item))},
+        {"primaryAction", omakit::actionKindToString(primary)},
         {"warnings", mergedWarnings},
+        {"installWarnings", installWarnings},
+        {"uninstallWarnings", uninstallWarnings},
         {"backupPaths", backupPaths},
         {"paths", pathEntries},
         {"localModifications", item.localModifications},
@@ -1132,8 +1488,8 @@ QVariantMap Backend::buildStackDetailMap(const omakit::CompositeStack &stack) co
         }
     }
 
-    const auto installPlan = m_planner.planStack(stack, omakit::ActionKind::Install, m_liveSnapshot, m_activeDoc);
-    const auto uninstallPlan = m_planner.planStack(stack, omakit::ActionKind::Uninstall, m_liveSnapshot, m_activeDoc);
+    const auto installPlan = m_planner.planStack(stack, omakit::ActionKind::Install, m_liveSnapshot, m_activeDoc, false);
+    const auto uninstallPlan = m_planner.planStack(stack, omakit::ActionKind::Uninstall, m_liveSnapshot, m_activeDoc, false);
 
     QStringList installCmds = stack.reinstallCommands;
     if (!installPlan.steps.isEmpty()) {
@@ -1151,13 +1507,25 @@ QVariantMap Backend::buildStackDetailMap(const omakit::CompositeStack &stack) co
                 uninstallCmds << s.commandPreview;
     }
 
-    QStringList warnings = stack.warnings;
-    for (const QString &w : installPlan.warnings)
-        if (!warnings.contains(w))
-            warnings << w;
+    QStringList installWarnings;
+    for (const QString &w : stack.warnings) {
+        if (!isUninstallOnlyWarning(w) && !installWarnings.contains(w))
+            installWarnings << w;
+    }
+    for (const QString &w : installPlan.warnings) {
+        if (!isUninstallOnlyWarning(w) && !installWarnings.contains(w))
+            installWarnings << w;
+    }
+
+    QStringList uninstallWarnings = stack.warnings;
     for (const QString &w : uninstallPlan.warnings)
-        if (!warnings.contains(w))
-            warnings << w;
+        if (!uninstallWarnings.contains(w))
+            uninstallWarnings << w;
+
+    const omakit::ActionKind primary = defaultActionForStack(stack);
+    const QStringList &warnings =
+        (primary == omakit::ActionKind::Install || primary == omakit::ActionKind::RestoreStock) ? installWarnings
+                                                                                                : uninstallWarnings;
 
     return {
         {"id", stack.id},
@@ -1171,14 +1539,20 @@ QVariantMap Backend::buildStackDetailMap(const omakit::CompositeStack &stack) co
         {"active", stack.active},
         {"memberCount", stack.totalMemberCount},
         {"installedMemberCount", stack.installedMemberCount},
+        {"machineCreatedAt", omakit::formatIsoTimestamp(stack.earliestMachineCreatedAt)},
+        {"machineModifiedAt", omakit::formatIsoTimestamp(stack.latestMachineModifiedAt)},
+        {"manifestUpdatedAt", omakit::formatIsoTimestamp(stack.latestManifestUpdatedAt)},
+        {"driftDirection", stack.driftDirection},
         {"installSupported", installPlan.automated || !stack.reinstallCommands.isEmpty()},
         {"installRequiresElevation", installPlan.elevatedStepCount > 0},
         {"installCommands", installCmds},
         {"uninstallSupported", uninstallPlan.automated || !stack.uninstallCommands.isEmpty()},
         {"uninstallRequiresElevation", uninstallPlan.elevatedStepCount > 0},
         {"uninstallCommands", uninstallCmds},
-        {"primaryAction", omakit::actionKindToString(defaultActionForStack(stack))},
+        {"primaryAction", omakit::actionKindToString(primary)},
         {"warnings", warnings},
+        {"installWarnings", installWarnings},
+        {"uninstallWarnings", uninstallWarnings},
         {"backupPaths", uninstallPlan.backupPaths},
         {"paths", pathEntries},
         {"members", members},

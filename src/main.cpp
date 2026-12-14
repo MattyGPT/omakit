@@ -27,14 +27,14 @@ int main(int argc, char *argv[]) {
             qputenv("QT_QPA_PLATFORM", "offscreen");
         QCoreApplication app(argc, argv);
         app.setApplicationName("omakit");
-        app.setApplicationVersion("0.1.0");
+        app.setApplicationVersion(QStringLiteral(OMAKIT_VERSION));
         const omakit::SystemPaths paths = omakit::SystemPaths::systemDefaults(QCoreApplication::applicationFilePath());
         return omakit::runCli(argc, argv, paths).exitCode;
     }
 
     QGuiApplication app(argc, argv);
     app.setApplicationName("omakit");
-    app.setApplicationVersion("0.1.0");
+    app.setApplicationVersion(QStringLiteral(OMAKIT_VERSION));
 
     const omakit::SystemPaths paths = omakit::SystemPaths::systemDefaults(QCoreApplication::applicationFilePath());
     const omakit::CliResult cli = omakit::runCli(argc, argv, paths);

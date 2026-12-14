@@ -225,43 +225,68 @@ QJsonArray serializeStacks(const QList<CompositeStack> &stacks) {
     return arr;
 }
 
+QJsonObject serializeTimestamps(const CustomizationItem &it) {
+    QJsonObject ts;
+    if (it.machineCreatedAt.isValid())
+        ts.insert(QStringLiteral("machine_created_at"), formatIsoTimestamp(it.machineCreatedAt));
+    if (it.machineModifiedAt.isValid())
+        ts.insert(QStringLiteral("machine_modified_at"), formatIsoTimestamp(it.machineModifiedAt));
+    if (!it.machineTimestampSource.isEmpty())
+        ts.insert(QStringLiteral("machine_timestamp_source"), it.machineTimestampSource);
+    if (it.manifestAddedAt.isValid())
+        ts.insert(QStringLiteral("manifest_added_at"), formatIsoTimestamp(it.manifestAddedAt));
+    if (it.manifestUpdatedAt.isValid())
+        ts.insert(QStringLiteral("manifest_updated_at"), formatIsoTimestamp(it.manifestUpdatedAt));
+    if (it.upstreamCommitAt.isValid())
+        ts.insert(QStringLiteral("upstream_commit_at"), formatIsoTimestamp(it.upstreamCommitAt));
+    return ts;
+}
+
+QJsonObject serializeItemObject(const CustomizationItem &it, bool forSemanticHash) {
+    QJsonObject obj;
+    obj.insert(QStringLiteral("id"), it.id);
+    obj.insert(QStringLiteral("category"), it.category);
+    obj.insert(QStringLiteral("subcategory"), it.subcategory);
+    obj.insert(QStringLiteral("name"), it.name);
+    obj.insert(QStringLiteral("description"), it.description);
+    obj.insert(QStringLiteral("portability"), portabilityToString(it.portability));
+    obj.insert(QStringLiteral("status"),
+               it.manifestStatus.isEmpty() ? (it.active ? QStringLiteral("active") : QStringLiteral("inactive"))
+                                           : it.manifestStatus);
+    obj.insert(QStringLiteral("active"), it.active);
+    obj.insert(QStringLiteral("source"), serializeSourceInfo(it.source));
+    obj.insert(QStringLiteral("reinstall"), serializeActionSpec(it.reinstall));
+    obj.insert(QStringLiteral("uninstall"), serializeActionSpec(it.uninstall, true));
+    obj.insert(QStringLiteral("check_installed"), serializeCheckSpec(it.checkInstalled));
+    obj.insert(QStringLiteral("paths"), fromStringList(it.paths));
+    obj.insert(QStringLiteral("backup_paths"), fromStringList(it.backupPaths));
+    obj.insert(QStringLiteral("warnings"), fromStringList(it.warnings));
+    obj.insert(QStringLiteral("stack_ids"), fromStringList(it.stackIds));
+    if (!it.localModifications.isEmpty())
+        obj.insert(QStringLiteral("local_modifications"), fromStringList(it.localModifications));
+    if (!it.configDiff.stockPath.isEmpty() || !it.configDiff.unifiedDiff.isEmpty()
+        || !it.configDiff.sha256.isEmpty() || !it.configDiff.content.isEmpty()) {
+        obj.insert(QStringLiteral("config_diff"), serializeConfigDiff(it.configDiff));
+    }
+    if (!it.details.isEmpty()) {
+        QVariantMap detailsCopy = it.details;
+        if (forSemanticHash)
+            detailsCopy.remove(QStringLiteral("install_date"));
+        if (!detailsCopy.isEmpty())
+            obj.insert(QStringLiteral("details"), QJsonObject::fromVariantMap(detailsCopy));
+    }
+    if (!forSemanticHash) {
+        const QJsonObject ts = serializeTimestamps(it);
+        if (!ts.isEmpty())
+            obj.insert(QStringLiteral("timestamps"), ts);
+    }
+    return obj;
+}
+
 QJsonArray serializeItems(const QList<CustomizationItem> &items, bool forSemanticHash) {
     QJsonArray arr;
-    for (const CustomizationItem &it : items) {
-        QJsonObject obj;
-        obj.insert(QStringLiteral("id"), it.id);
-        obj.insert(QStringLiteral("category"), it.category);
-        obj.insert(QStringLiteral("subcategory"), it.subcategory);
-        obj.insert(QStringLiteral("name"), it.name);
-        obj.insert(QStringLiteral("description"), it.description);
-        obj.insert(QStringLiteral("portability"), portabilityToString(it.portability));
-        obj.insert(QStringLiteral("status"),
-                   it.manifestStatus.isEmpty() ? (it.active ? QStringLiteral("active") : QStringLiteral("inactive"))
-                                               : it.manifestStatus);
-        obj.insert(QStringLiteral("active"), it.active);
-        obj.insert(QStringLiteral("source"), serializeSourceInfo(it.source));
-        obj.insert(QStringLiteral("reinstall"), serializeActionSpec(it.reinstall));
-        obj.insert(QStringLiteral("uninstall"), serializeActionSpec(it.uninstall, true));
-        obj.insert(QStringLiteral("check_installed"), serializeCheckSpec(it.checkInstalled));
-        obj.insert(QStringLiteral("paths"), fromStringList(it.paths));
-        obj.insert(QStringLiteral("backup_paths"), fromStringList(it.backupPaths));
-        obj.insert(QStringLiteral("warnings"), fromStringList(it.warnings));
-        obj.insert(QStringLiteral("stack_ids"), fromStringList(it.stackIds));
-        if (!it.localModifications.isEmpty())
-            obj.insert(QStringLiteral("local_modifications"), fromStringList(it.localModifications));
-        if (!it.configDiff.stockPath.isEmpty() || !it.configDiff.unifiedDiff.isEmpty()
-            || !it.configDiff.sha256.isEmpty() || !it.configDiff.content.isEmpty()) {
-            obj.insert(QStringLiteral("config_diff"), serializeConfigDiff(it.configDiff));
-        }
-        if (!it.details.isEmpty()) {
-            QVariantMap detailsCopy = it.details;
-            if (forSemanticHash)
-                detailsCopy.remove(QStringLiteral("install_date"));
-            if (!detailsCopy.isEmpty())
-                obj.insert(QStringLiteral("details"), QJsonObject::fromVariantMap(detailsCopy));
-        }
-        arr.append(obj);
-    }
+    for (const CustomizationItem &it : items)
+        arr.append(serializeItemObject(it, forSemanticHash));
     return arr;
 }
 
@@ -363,11 +388,13 @@ ManifestStore::LoadResult ManifestStore::parseJson(const QByteArray &jsonBytes, 
     // Parse composite_stacks
     const QJsonArray stacksArr = root.value(QStringLiteral("composite_stacks")).toArray();
     doc.stacks.reserve(stacksArr.size());
+    int stackIdx = 0;
     for (const QJsonValue &sv : stacksArr) {
         if (!sv.isObject())
             continue;
         const QJsonObject so = sv.toObject();
         CompositeStack st;
+        st.manifestIndex = stackIdx++;
         st.id = so.value(QStringLiteral("id")).toString();
         st.name = so.value(QStringLiteral("name")).toString();
         st.summary = so.value(QStringLiteral("summary")).toString();
@@ -382,13 +409,16 @@ ManifestStore::LoadResult ManifestStore::parseJson(const QByteArray &jsonBytes, 
     }
 
     // Parse items
+    const QDateTime docGenDt = parseIsoTimestamp(doc.generatedAt);
     const QJsonArray itemsArr = root.value(QStringLiteral("items")).toArray();
     doc.items.reserve(itemsArr.size());
+    int itemIdx = 0;
     for (const QJsonValue &iv : itemsArr) {
         if (!iv.isObject())
             continue;
         const QJsonObject io = iv.toObject();
         CustomizationItem it;
+        it.manifestIndex = itemIdx++;
         it.id = io.value(QStringLiteral("id")).toString();
         it.category = io.value(QStringLiteral("category")).toString();
         it.subcategory = io.value(QStringLiteral("subcategory")).toString();
@@ -412,6 +442,39 @@ ManifestStore::LoadResult ManifestStore::parseJson(const QByteArray &jsonBytes, 
             it.configDiff = parseConfigDiff(io.value(QStringLiteral("config_diff")).toObject());
         if (io.value(QStringLiteral("details")).isObject())
             it.details = io.value(QStringLiteral("details")).toObject().toVariantMap();
+
+        if (io.value(QStringLiteral("timestamps")).isObject()) {
+            const QJsonObject ts = io.value(QStringLiteral("timestamps")).toObject();
+            it.machineCreatedAt = parseIsoTimestamp(ts.value(QStringLiteral("machine_created_at")).toString());
+            it.machineModifiedAt = parseIsoTimestamp(ts.value(QStringLiteral("machine_modified_at")).toString());
+            it.machineTimestampSource = ts.value(QStringLiteral("machine_timestamp_source")).toString();
+            it.manifestAddedAt = parseIsoTimestamp(ts.value(QStringLiteral("manifest_added_at")).toString());
+            it.manifestUpdatedAt = parseIsoTimestamp(ts.value(QStringLiteral("manifest_updated_at")).toString());
+            it.upstreamCommitAt = parseIsoTimestamp(ts.value(QStringLiteral("upstream_commit_at")).toString());
+        }
+
+        // Backward-compatible v1.0/v1.1 timestamp synthesis
+        const QDateTime legacyInstallDt =
+            parseIsoTimestamp(it.details.value(QStringLiteral("install_date")).toString());
+        if (!it.machineCreatedAt.isValid() && legacyInstallDt.isValid())
+            it.machineCreatedAt = legacyInstallDt;
+        if (!it.machineModifiedAt.isValid() && legacyInstallDt.isValid()) {
+            it.machineModifiedAt = legacyInstallDt;
+            if (it.machineTimestampSource.isEmpty())
+                it.machineTimestampSource = QStringLiteral("pacman_db");
+        }
+        if (!it.manifestUpdatedAt.isValid()) {
+            if (it.machineModifiedAt.isValid())
+                it.manifestUpdatedAt = it.machineModifiedAt;
+            else if (docGenDt.isValid())
+                it.manifestUpdatedAt = docGenDt;
+        }
+        if (!it.manifestAddedAt.isValid()) {
+            if (it.machineCreatedAt.isValid())
+                it.manifestAddedAt = it.machineCreatedAt;
+            else
+                it.manifestAddedAt = it.manifestUpdatedAt;
+        }
 
         if (io.contains(QStringLiteral("active")) && io.value(QStringLiteral("active")).isBool()) {
             it.active = io.value(QStringLiteral("active")).toBool();
@@ -468,11 +531,11 @@ QJsonDocument ManifestStore::toJsonDocument(const ManifestDocument &doc) {
     machineObj.insert(QStringLiteral("install_date"), doc.machine.installDate);
 
     QJsonObject metaObj;
-    metaObj.insert(QStringLiteral("schema_version"), QStringLiteral("1.1"));
+    metaObj.insert(QStringLiteral("schema_version"), QStringLiteral("1.2"));
     metaObj.insert(QStringLiteral("generator_version"),
-                   doc.generatorVersion.isEmpty() ? QStringLiteral("0.1.0") : doc.generatorVersion);
+                   doc.generatorVersion.isEmpty() ? QStringLiteral(OMAKIT_VERSION) : doc.generatorVersion);
     metaObj.insert(QStringLiteral("generated_at"),
-                   doc.generatedAt.isEmpty() ? QDateTime::currentDateTime().toString(Qt::ISODate) : doc.generatedAt);
+                   doc.generatedAt.isEmpty() ? QDateTime::currentDateTimeUtc().toString(Qt::ISODate) : doc.generatedAt);
     metaObj.insert(QStringLiteral("semantic_hash"),
                    doc.semanticHash.isEmpty() ? computeSemanticHash(doc) : doc.semanticHash);
     metaObj.insert(QStringLiteral("machine"), machineObj);
@@ -489,7 +552,23 @@ QJsonDocument ManifestStore::toJsonDocument(const ManifestDocument &doc) {
 }
 
 ManifestStore::SaveResult ManifestStore::saveToFile(const ManifestDocument &doc, const QString &filePath) {
-    const QByteArray bytes = toJsonDocument(doc).toJson(QJsonDocument::Indented);
+    ManifestDocument toSave = doc;
+    if (QFileInfo::exists(filePath)) {
+        const auto existing = loadFromFile(filePath);
+        if (existing.ok)
+            preserveManifestTimestamps(toSave, existing.document);
+    }
+    const QDateTime fallbackDt = parseIsoTimestamp(toSave.generatedAt).isValid()
+                                     ? parseIsoTimestamp(toSave.generatedAt)
+                                     : QDateTime::currentDateTimeUtc();
+    for (CustomizationItem &it : toSave.items) {
+        if (!it.manifestUpdatedAt.isValid())
+            it.manifestUpdatedAt = it.machineModifiedAt.isValid() ? it.machineModifiedAt : fallbackDt;
+        if (!it.manifestAddedAt.isValid())
+            it.manifestAddedAt = it.machineCreatedAt.isValid() ? it.machineCreatedAt : it.manifestUpdatedAt;
+    }
+
+    const QByteArray bytes = toJsonDocument(toSave).toJson(QJsonDocument::Indented);
     const QFileInfo fi(filePath);
     if (!fi.absolutePath().isEmpty() && !QDir().mkpath(fi.absolutePath())) {
         return {false, QStringLiteral("Failed to create parent directory: %1").arg(fi.absolutePath())};
@@ -518,7 +597,7 @@ QString ManifestStore::renderManualChecklistMarkdown(const ManifestDocument &doc
     const QString host = doc.machine.hostname.isEmpty() ? QStringLiteral("Omarchy") : doc.machine.hostname;
     w(QStringLiteral("# Omakit Manual & Guided Checklist — `%1`").arg(host));
     w({});
-    w(QStringLiteral("> **Generated:** `%1` · **Omarchy:** `%2` (%3) · **Schema:** `1.1`")
+    w(QStringLiteral("> **Generated:** `%1` · **Omarchy:** `%2` (%3) · **Schema:** `1.2`")
           .arg(doc.generatedAt.isEmpty() ? QDateTime::currentDateTime().toString(Qt::ISODate) : doc.generatedAt,
                doc.machine.omarchyVersion.isEmpty() ? QStringLiteral("unknown") : doc.machine.omarchyVersion,
                doc.machine.omarchyChannel.isEmpty() ? QStringLiteral("unknown") : doc.machine.omarchyChannel));
@@ -684,6 +763,54 @@ QString ManifestStore::computeSemanticHash(const ManifestDocument &doc) {
     const QByteArray canonical = QJsonDocument(payload).toJson(QJsonDocument::Compact);
     const QByteArray digest = QCryptographicHash::hash(canonical, QCryptographicHash::Sha256).toHex();
     return QString::fromLatin1(digest.left(16));
+}
+
+QString ManifestStore::computeItemFingerprint(const CustomizationItem &item) {
+    const QByteArray canonical = QJsonDocument(serializeItemObject(item, true)).toJson(QJsonDocument::Compact);
+    const QByteArray digest = QCryptographicHash::hash(canonical, QCryptographicHash::Sha256).toHex();
+    return QString::fromLatin1(digest.left(16));
+}
+
+void ManifestStore::preserveManifestTimestamps(ManifestDocument &nextDoc, const ManifestDocument &previousDoc) {
+    // Compare both documents in canonical synthesized form so unsynthesized
+    // in-memory docs match manifests loaded via loadFromFile().
+    ManifestDocument canonicalNext = nextDoc;
+    LiveReconciler::synthesizeMissingMetadata(canonicalNext);
+
+    QHash<QString, QString> prevFingerprints;
+    QHash<QString, QDateTime> prevAdded;
+    QHash<QString, QDateTime> prevUpdated;
+    prevFingerprints.reserve(previousDoc.items.size());
+    prevAdded.reserve(previousDoc.items.size());
+    prevUpdated.reserve(previousDoc.items.size());
+
+    for (const CustomizationItem &prev : previousDoc.items) {
+        prevFingerprints.insert(prev.id, computeItemFingerprint(prev));
+        if (prev.manifestAddedAt.isValid())
+            prevAdded.insert(prev.id, prev.manifestAddedAt);
+        if (prev.manifestUpdatedAt.isValid())
+            prevUpdated.insert(prev.id, prev.manifestUpdatedAt);
+    }
+
+    const QDateTime nowUtc = parseIsoTimestamp(nextDoc.generatedAt).isValid()
+                                 ? parseIsoTimestamp(nextDoc.generatedAt)
+                                 : QDateTime::currentDateTimeUtc();
+
+    for (int i = 0; i < nextDoc.items.size(); ++i) {
+        CustomizationItem &it = nextDoc.items[i];
+        if (prevAdded.contains(it.id))
+            it.manifestAddedAt = prevAdded.value(it.id);
+        else if (!it.manifestAddedAt.isValid())
+            it.manifestAddedAt = nowUtc;
+
+        const QString curFp = computeItemFingerprint(canonicalNext.items.at(i));
+        if (prevFingerprints.contains(it.id) && prevFingerprints.value(it.id) == curFp
+            && prevUpdated.contains(it.id)) {
+            it.manifestUpdatedAt = prevUpdated.value(it.id);
+        } else if (!it.manifestUpdatedAt.isValid() || prevFingerprints.contains(it.id)) {
+            it.manifestUpdatedAt = nowUtc;
+        }
+    }
 }
 
 } // namespace omakit

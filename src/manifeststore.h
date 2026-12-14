@@ -1,8 +1,9 @@
 #pragma once
 
 // ManifestStore: parses and exports Omarchy Customization Manifest JSON
-// (backward-compatible v1.0 and v1.1), hoisting raw_sections diffs onto items
-// and writing atomically via QSaveFile(setDirectWriteFallback(false)).
+// (backward-compatible v1.0, v1.1, and v1.2), hoisting raw_sections diffs onto
+// items, preserving manifestAddedAt/manifestUpdatedAt on re-export, and writing
+// atomically via QSaveFile(setDirectWriteFallback(false)).
 
 #include "types.h"
 
@@ -37,6 +38,8 @@ public:
     static SaveResult saveTextAtomically(const QString &content, const QString &filePath);
 
     static QString computeSemanticHash(const ManifestDocument &doc);
+    static QString computeItemFingerprint(const CustomizationItem &item);
+    static void preserveManifestTimestamps(ManifestDocument &nextDoc, const ManifestDocument &previousDoc);
 };
 
 } // namespace omakit

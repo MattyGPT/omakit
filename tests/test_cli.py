@@ -119,7 +119,7 @@ class OmakitCliTests(unittest.TestCase):
     def test_version_and_help(self) -> None:
         res = run_omakit("--version")
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertIn("omakit 0.1.0", res.stdout)
+        self.assertIn("omakit 0.2.0", res.stdout)
 
         hres = run_omakit("--help")
         self.assertEqual(hres.returncode, 0, hres.stderr)
@@ -128,6 +128,8 @@ class OmakitCliTests(unittest.TestCase):
         self.assertIn("plan", hres.stdout)
         self.assertIn("skill install", hres.stdout)
         self.assertIn("--search", hres.stdout)
+        self.assertIn("--sort", hres.stdout)
+        self.assertIn("--group", hres.stdout)
 
     def test_search_flag_missing_argument_fails(self) -> None:
         res = run_omakit("open", "--search")
@@ -149,7 +151,11 @@ class OmakitCliTests(unittest.TestCase):
             self.assertIn("items", parsed)
             self.assertIn("composite_stacks", parsed)
             self.assertTrue(out_file.is_file())
-            self.assertEqual(json.loads(out_file.read_text(encoding="utf-8"))["meta"]["schema_version"], "1.1")
+            self.assertEqual(json.loads(out_file.read_text(encoding="utf-8"))["meta"]["schema_version"], "1.2")
+
+            bad_sort = run_omakit("scan", "--sort", "bogus_mode")
+            self.assertEqual(bad_sort.returncode, 1)
+            self.assertIn("invalid sort mode", bad_sort.stderr)
 
     def test_diff_json_and_missing_file(self) -> None:
         missing = run_omakit("diff", "/nonexistent/omakit-missing.json", "--json")
@@ -172,6 +178,17 @@ class OmakitCliTests(unittest.TestCase):
             port_only = run_omakit("diff", str(mf), "--json", "--portability", "portable")
             self.assertEqual(port_only.returncode, 0, port_only.stderr)
             self.assertEqual(json.loads(port_only.stdout)["total_items"], 1)
+
+            sorted_diff = run_omakit(
+                "diff", str(mf), "--json", "--sort", "status", "--group", "auto", "--status", "not_installed"
+            )
+            self.assertEqual(sorted_diff.returncode, 0, sorted_diff.stderr)
+            sp = json.loads(sorted_diff.stdout)
+            self.assertEqual(sp["sort_mode"], "status")
+            self.assertEqual(sp["total_items"], 1)
+            self.assertEqual(sp["items"][0]["drift_direction"], "only_manifest")
+            self.assertEqual(sp["items"][0]["section_group"], "not_installed")
+            self.assertTrue(sp["items"][0]["manifest_updated_at"])
 
     def test_plan_install_uninstall_and_unknown_id(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

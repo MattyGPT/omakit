@@ -854,7 +854,7 @@ ActionPlanner::CascadeCheck ActionPlanner::checkPackageRemovalCascade(const QStr
 }
 
 ActionPlan ActionPlanner::planItem(const CustomizationItem &item, ActionKind action, const ScanSnapshot &live,
-                                   const ManifestDocument &contextDoc) const {
+                                   const ManifestDocument &contextDoc, bool runLiveCascadeCheck) const {
     Q_UNUSED(contextDoc);
     ActionPlan plan;
     for (const QString &w : item.warnings)
@@ -982,7 +982,17 @@ ActionPlan ActionPlanner::planItem(const CustomizationItem &item, ActionKind act
         }
 
         // Uninstall / Drop package
-        const CascadeCheck cc = checkPackageRemovalCascade({pkg}, live.stockBasePackages);
+        CascadeCheck cc;
+        if (runLiveCascadeCheck) {
+            cc = checkPackageRemovalCascade({pkg}, live.stockBasePackages);
+        } else {
+            // Non-blocking path: perform O(1) direct stock-base check without spawning pacman.
+            const QSet<QString> protectedBase = readStockBasePackages(m_paths, live.stockBasePackages);
+            cc.ok = true;
+            cc.wouldRemove = {pkg};
+            if (protectedBase.contains(pkg) || pkg == QLatin1String("omarchy") || pkg == QLatin1String("hyprland"))
+                cc.stockBaseHits = {pkg};
+        }
         plan.cascadeRemovals = cc.wouldRemove;
 
         if (!cc.stockBaseHits.isEmpty()) {
@@ -1442,7 +1452,12 @@ ActionPlan ActionPlanner::planItem(const CustomizationItem &item, ActionKind act
                         QStringLiteral("Clone theme %1").arg(slug),
                         QStringLiteral("Clone theme repository without switching active theme"), m_paths.gitBin,
                         {QStringLiteral("clone"), QStringLiteral("--"), item.source.url, themeDir}));
-                    if (item.active) {
+                    const bool shouldActivate =
+                        item.active
+                        && (item.manifestStatus.isEmpty() || item.manifestStatus == QLatin1String("active"))
+                        && (item.checkInstalled.expected.isEmpty()
+                            || item.checkInstalled.expected == QLatin1String("active"));
+                    if (shouldActivate) {
                         plan.steps.append(makeStep(item, action, QStringLiteral("theme-set"),
                                                    QStringLiteral("Activate theme %1").arg(slug),
                                                    QStringLiteral("Apply active theme via omarchy theme set"),
@@ -2202,7 +2217,7 @@ ActionPlan ActionPlanner::planItem(const CustomizationItem &item, ActionKind act
 }
 
 ActionPlan ActionPlanner::planStack(const CompositeStack &stack, ActionKind action, const ScanSnapshot &live,
-                                    const ManifestDocument &contextDoc) const {
+                                    const ManifestDocument &contextDoc, bool runLiveCascadeCheck) const {
     ActionPlan combined;
     for (const QString &w : stack.warnings)
         appendUnique(combined.warnings, w);
@@ -2269,14 +2284,14 @@ ActionPlan ActionPlanner::planStack(const CompositeStack &stack, ActionKind acti
                              .arg(member.name, sharedOtherOwners.value(mid).join(QStringLiteral(", "))));
         }
 
-        ActionPlan mp = planItem(member, action, live, contextDoc);
+        ActionPlan mp = planItem(member, action, live, contextDoc, runLiveCascadeCheck);
         for (ActionStep &step : mp.steps) {
             appendUnique(step.affectedItemIds, stack.id);
         }
         memberPlans.append(mp);
     }
 
-    combined = combineAndOptimize(memberPlans);
+    combined = combineAndOptimize(memberPlans, runLiveCascadeCheck);
     for (const QString &w : stack.warnings)
         appendUnique(combined.warnings, w);
     for (const QString &w : stackWarnings)
@@ -2285,7 +2300,7 @@ ActionPlan ActionPlanner::planStack(const CompositeStack &stack, ActionKind acti
     return combined;
 }
 
-ActionPlan ActionPlanner::combineAndOptimize(const QList<ActionPlan> &plans) const {
+ActionPlan ActionPlanner::combineAndOptimize(const QList<ActionPlan> &plans, bool runLiveCascadeCheck) const {
     ActionPlan out;
     QList<ActionStep> rawSteps;
 
@@ -2462,7 +2477,7 @@ ActionPlan ActionPlanner::combineAndOptimize(const QList<ActionPlan> &plans) con
 
     if (!batchRemovePkgs.isEmpty()) {
         bool batchBlocked = false;
-        if (batchRemovePkgs.size() > 1) {
+        if (batchRemovePkgs.size() > 1 && runLiveCascadeCheck) {
             const CascadeCheck cc = checkPackageRemovalCascade(batchRemovePkgs, {});
             for (const QString &r : cc.wouldRemove)
                 appendUnique(out.cascadeRemovals, r);
